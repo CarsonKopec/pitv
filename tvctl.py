@@ -59,7 +59,7 @@ from datetime import datetime, timedelta
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.2"
+VERSION = "3.2.1"
 HERE = os.path.dirname(os.path.realpath(__file__))
 UPDATE_REPO = os.environ.get("TV_UPDATE_REPO", "CarsonKopec/pitv")  # releases on GitHub come from here
 UPDATE_API = os.environ.get("TV_UPDATE_API", "https://api.github.com").rstrip("/")
