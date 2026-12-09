@@ -258,10 +258,21 @@ _draw_lock = threading.Lock()
 
 
 def _console_mode(graphics):
-    """Stop (or let) the text console draw over the screen: login prompt, cursor."""
+    """Stop (or let) the text console draw over the screen: login prompt, cursor.
+
+    Taking the screen also turns console blanking off. Left on, Linux blanks an idle console
+    after 10 minutes, and with the Pi's KMS driver that switches the HDMI signal off: the TV
+    says "no signal" and may go to standby or change inputs. A screen blanked before tvctl
+    started would also stay dark under its pictures, so wake it first."""
     try:
         import fcntl
-        with open("/dev/tty0", "wb") as tty:
+        with open("/dev/tty0", "wb", buffering=0) as tty:
+            if graphics:
+                try:
+                    tty.write(b"\033[9;0]\033[14;0]")     # blank and power-down timers off, until the next boot
+                    fcntl.ioctl(tty, 0x541C, bytes([4]))  # TIOCLINUX, TIOCL_UNBLANKSCREEN: wake a blanked screen
+                except OSError:
+                    pass
             fcntl.ioctl(tty, 0x4B3A, 1 if graphics else 0)  # KDSETMODE: KD_GRAPHICS / KD_TEXT
     except (ImportError, OSError):
         pass  # not root, or no console: pictures still show, text may land on top

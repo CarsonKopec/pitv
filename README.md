@@ -328,6 +328,14 @@ Pi can't get the time from the internet.
 Linux, or in Task Scheduler on Windows (right-click **Lobby TVs hub** → **Run**). Its log
 says why it stopped.
 
+**The TV says "no signal" after the Pi sits on its text console for a while.** Linux blanks
+an idle console after about 10 minutes, and on a Pi that switches the HDMI signal off. tvctl
+turns this off whenever it runs, and `setup.sh` turns it off for good from the next boot
+(`consoleblank=0`). So if you see the console at all, tvctl isn't running: check
+`systemctl status tvctl` and `journalctl -u tvctl -n 30`. If you haven't rebooted since
+setup, do that once. To check the setting, `cat /sys/module/kernel/parameters/consoleblank`
+should print `0`.
+
 **There's no picture, or you see login text.** The Pi has to boot to the console, not the
 desktop. Check that `ls /dev/fb0` finds the framebuffer.
 
