@@ -144,7 +144,32 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 EOF
+
+echo "==> The update helper (installs updates you start from the dashboard)"
+# The hub runs as lobbytv and can't change its own program. When you click Update on the
+# dashboard, it downloads and checks the release, then leaves a request in its data folder;
+# this installs it as root, restarts the hub, and goes back if the new version doesn't start.
+cat > /etc/systemd/system/tvctl-hub-update.service <<EOF
+[Unit]
+Description=Lobby TV hub: install an update asked for from the dashboard
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 $LIB/tvctl.py hub-update --data $DATA --port $PORT
+TimeoutStartSec=900
+EOF
+cat > /etc/systemd/system/tvctl-hub-update.path <<EOF
+[Unit]
+Description=Lobby TV hub: wait for update requests from the dashboard
+
+[Path]
+PathExists=$DATA/update-request.json
+
+[Install]
+WantedBy=multi-user.target
+EOF
 systemctl daemon-reload
+systemctl enable --now tvctl-hub-update.path >/dev/null
 systemctl enable tvctl-hub.service >/dev/null
 systemctl restart tvctl-hub.service
 if [ -f /etc/systemd/system/tvctl.service ]; then

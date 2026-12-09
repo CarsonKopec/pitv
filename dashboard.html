@@ -87,6 +87,13 @@
   .notice.good { background: var(--good-soft); color: var(--good); }
   .notice:empty { display: none; }
   .push-right { margin-left: auto; }
+  .updates { margin-bottom: 1rem; }
+  .update-row { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: flex-start; margin-top: .7rem; }
+  .update-row > div { flex: 1 1 16rem; min-width: 0; }
+  .log { margin: .5rem 0 0; padding: .6rem .7rem; max-height: 14rem; overflow: auto; border-radius: 8px;
+         background: #12161e; color: #cdd6e4; font: .78rem/1.45 ui-monospace, Consolas, monospace; white-space: pre-wrap; }
+  .notes { white-space: pre-wrap; color: var(--muted); font-size: .88rem; margin-top: .3rem; }
+  details summary { cursor: pointer; color: var(--accent); font-size: .88rem; }
   .summary { margin-top: .8rem; padding-top: .7rem; border-top: 1px solid var(--line); font-size: .88rem; }
   .summary ul { margin: .2rem 0 0; padding-left: 1.1rem; }
   .panel { margin-top: .8rem; padding: .8rem; border-radius: 10px; background: #f8f9fb; border: 1px solid var(--line); }
@@ -158,7 +165,7 @@
   <a href="/logout">Log out</a>
 </header>
 <main>
-  <section id="tvs"><div id="nearby"></div><div id="add-ip"></div><div id="tv-list"></div></section>
+  <section id="tvs"><div id="updates"></div><div id="nearby"></div><div id="add-ip"></div><div id="tv-list"></div></section>
   <section id="sets" hidden></section>
   <footer id="foot"></footer>
 </main>
@@ -436,13 +443,16 @@ function makeTVCard(name) {
   c.notice = el('div', { class: 'notice', role: 'status' });
   c.resume = el('button', { onclick: () => override(c, null) }, 'Back to schedule');
   c.restart = el('button', { class: 'link push-right', onclick: () => restartPi(c) }, 'Restart Pi');
+  c.update = el('button', { class: 'link', onclick: () => updatePi(c) });
+  c.rollback = el('button', { class: 'link', onclick: () => rollbackPi(c) });
+  c.log = el('pre', { class: 'log', hidden: true });
   c.summary = el('div', { class: 'summary' });
   c.quick = el('div');  // "Turn on now" chooser, right under its button
   c.panel = el('div');  // schedule editor
   c.root = el('article', { class: 'card tv' },
     el('div', { class: 'tv-head' }, el('div', {}, c.label, c.host), c.pill),
     el('div', { class: 'screen' }, c.img, c.screenText),
-    c.line1, c.line2, c.details, c.problem, c.notice,
+    c.line1, c.line2, c.details, c.problem, c.notice, c.log,
     el('div', { class: 'actions' },
       el('button', { class: 'primary', onclick: () => openOnNow(c) }, 'Turn on now'),
       el('button', { onclick: () => override(c, 'off') }, 'Turn off now'),
@@ -451,7 +461,7 @@ function makeTVCard(name) {
     c.summary,
     el('div', { class: 'actions' },
       el('button', { class: 'link', onclick: () => openEditor(c) }, 'Edit name and schedule'),
-      c.restart),
+      c.update, c.rollback, c.restart),
     c.panel);
   return c;
 }
@@ -464,8 +474,17 @@ function updateTVCard(c, d) {
     (s.version && s.version !== state.version ? ` · version ${s.version}, needs updating` : '');
   const phase = d.restart && d.restart.phase;  // restarting, done or failed
   const restarting = phase === 'restarting';
-  c.pill.textContent = restarting ? 'Restarting' : d.online ? 'Online' : 'Offline';
-  c.pill.className = 'pill ' + (restarting ? 'busy' : d.online ? 'good' : 'bad');
+  const u = s.update && Date.now() - new Date(s.update.at).getTime() < 86400000 ? s.update : null;
+  const updating = !!d.update_sent || !!(u && (u.state === 'working' || u.state === 'trying'));
+  c.pill.textContent = restarting ? 'Restarting' : updating ? 'Updating' : d.online ? 'Online' : 'Offline';
+  c.pill.className = 'pill ' + (restarting || updating ? 'busy' : d.online ? 'good' : 'bad');
+  const canUpdate = d.linked && s.can_update;
+  c.update.hidden = !canUpdate || s.version === state.version;
+  c.update.textContent = `Update to ${state.version}`;
+  c.update.disabled = !d.online || updating || restarting;
+  c.rollback.hidden = !canUpdate || !s.previous || s.previous === s.version;
+  c.rollback.textContent = `Roll back to ${s.previous}`;
+  c.rollback.disabled = !d.online || updating || restarting;
   c.restart.disabled = !d.online || restarting || !d.linked;
   c.restart.title = restarting ? 'Already restarting' : d.online ? '' : 'This Pi is offline, so it can’t get the message';
   c.details.textContent = d.online ? infoParts(s.system || {}, false).join(' · ') : '';
@@ -478,7 +497,8 @@ function updateTVCard(c, d) {
   } else {
     c.img.hidden = true;
     c.img.dataset.id = '';
-    c.screenText.textContent = !d.linked ? 'Not linked' : restarting && !d.online ? 'Restarting…' : !d.online ? 'No contact with this Pi' :
+    c.screenText.textContent = !d.linked ? 'Not linked' : restarting && !d.online ? 'Restarting…' :
+      updating ? 'Updating…' : !d.online ? 'No contact with this Pi' :
       s.wanted === 'off' ? 'Off' : s.mode === 'starting' ? 'Starting up…' : 'Nothing to show right now';
   }
 
@@ -524,16 +544,117 @@ function updateTVCard(c, d) {
     problems.push(d.online && /^couldn.t restart/.test(s.problem || '')
       ? 'Unplug the Pi’s power for a few seconds and plug it back in instead.'
       : 'It hasn’t come back since the restart. Unplug its power for a few seconds and plug it back in.');
+  let updateNote = '';
+  if (u && u.state === 'failed')
+    problems.push(`${u.action === 'rollback' ? 'Roll back' : 'Update'} failed: it’s still on ${s.version}. The log is below and on its TV.`);
+  else if (u && u.state === 'rolled back')
+    problems.push(`The update to ${u.to} didn’t check in with the hub, so it went back to ${s.version} by itself.`);
+  else if (u && u.state === 'working')
+    updateNote = `${u.action === 'rollback' ? 'Rolling back' : 'Updating'} to ${u.to}… its TV shows the log too.`;
+  else if (u && u.state === 'trying')
+    updateNote = `Restarting on ${u.to}…`;
+  else if (d.update_sent)
+    updateNote = d.update_sent === 'rollback' ? 'Roll back sent…' : 'Update sent…';
+  else if (u && u.state === 'done' && Date.now() - new Date(u.at).getTime() < 900000)
+    updateNote = u.action === 'rollback' ? `Rolled back to ${u.to}.` : `Updated to ${u.to}.`;
   c.problem.textContent = problems.join(' ');
   c.notice.textContent = restarting ? 'Restarting… the TV may go black for about a minute.' :
-    phase === 'done' ? 'Restarted ' + ago(d.restart.at) + ' and back up.' : '';
-  c.notice.className = 'notice' + (phase === 'done' ? ' good' : '');
+    phase === 'done' ? 'Restarted ' + ago(d.restart.at) + ' and back up.' : updateNote;
+  c.notice.className = 'notice' + (phase === 'done' || (u && u.state === 'done' && updateNote) ? ' good' : '');
+  const showLog = u && u.state !== 'done' && u.log && u.log.length;
+  c.log.hidden = !showLog;
+  if (showLog && c.log.textContent !== u.log.join('\n')) {
+    c.log.textContent = u.log.join('\n');
+    c.log.scrollTop = c.log.scrollHeight;
+  }
   c.resume.hidden = !d.override;
 
   c.summary.replaceChildren(d.schedule.length
     ? el('div', {}, el('strong', {}, 'Schedule'), el('ul', {}, d.schedule.map(b => el('li', {},
         fmtBlock(b), el('span', { class: 'sub' }, ' · ' + (b.sets.map(setName).filter(Boolean).join(', ') || 'no pictures'))))))
     : el('div', { class: 'sub' }, 'No schedule yet. The TV stays off unless you turn it on.'));
+}
+
+function updatePi(c) {
+  if (!confirm(`Update “${c.d.label}” to tvctl ${state.version}? Its TV shows the update on screen for about a minute. If the new version doesn’t check in, it goes back by itself.`)) return;
+  attempt(() => api(`/api/displays/${encodeURIComponent(c.name)}/update`, {}), 'Update sent.');
+}
+
+function rollbackPi(c) {
+  if (!confirm(`Roll “${c.d.label}” back to tvctl ${c.d.status.previous}?`)) return;
+  attempt(() => api(`/api/displays/${encodeURIComponent(c.name)}/rollback`, {}), 'Roll back sent.');
+}
+
+// ---------------------------------------------------------------- updates
+
+function renderUpdates() {
+  const u = state.updates, box = $('#updates');
+  if (!u) return box.replaceChildren();
+  const tvs = state.displays.filter(d => d.linked && d.status && d.status.version && d.status.version !== state.version);
+  const behind = tvs.filter(d => d.status.can_update), byHand = tvs.filter(d => !d.status.can_update);
+  const key = JSON.stringify([u, state.version, behind.map(d => [d.label, d.status.version, d.online]), byHand.map(d => d.label)]);
+  if (key === renderUpdates.key) return;
+  renderUpdates.key = key;
+
+  const hu = u.hub_update, busy = !!hu && (hu.state === 'waiting' || hu.state === 'working') && !hu.stuck;
+  const newest = u.newer[0];
+  const rows = [el('div', { class: 'update-row' },
+    el('div', {}, el('strong', {}, `Hub: tvctl ${state.version}`),
+      el('div', { class: 'sub' }, u.error || (u.checked ? `${newest ? 'An update is available' : 'Up to date'} · checked ${ago(u.checked)}`
+                                                        : 'Hasn’t checked GitHub for updates yet'))),
+    el('button', { class: 'link push-right', onclick: checkUpdates }, 'Check for updates'))];
+  if (newest) rows.push(el('div', { class: 'update-row' },
+    el('div', {}, el('strong', {}, `tvctl ${newest.version}` + (newest.name && newest.name !== newest.tag ? ` · ${newest.name}` : '')),
+      newest.published ? el('div', { class: 'sub' }, 'Released ' + fmtDate(newest.published)) : null,
+      newest.notes ? el('details', {}, el('summary', {}, 'What’s new'), el('div', { class: 'notes' }, newest.notes)) : null),
+    el('button', { class: 'primary push-right', disabled: !!u.hub_updater || busy, onclick: () => updateHub(newest.version) },
+      `Update hub to ${newest.version}`)));
+  if (u.hub_updater) rows.push(el('div', { class: 'sub update-row' }, u.hub_updater));
+  else if (u.hub_previous && u.hub_previous !== state.version) rows.push(el('div', {},
+    el('button', { class: 'link', disabled: busy, onclick: rollbackHub }, `Roll back hub to ${u.hub_previous}`)));
+  if (hu) {
+    const rb = hu.action === 'rollback';
+    const label = {
+      waiting: rb ? `Waiting to roll the hub back to ${hu.to}…` : `Waiting to update the hub to ${hu.to}…`,
+      working: rb ? `Rolling the hub back to ${hu.to}… the dashboard goes away for about a minute.`
+                  : `Updating the hub to ${hu.to}… the dashboard goes away for about a minute.`,
+      done: rb ? `Hub rolled back to ${hu.to}.` : `Hub updated to ${hu.to}.`,
+      failed: `The hub ${rb ? 'roll back' : 'update'} failed: it’s still on ${state.version}.`,
+      'rolled back': `tvctl ${hu.to} didn’t start, so the hub went back to ${state.version} by itself.`,
+    }[hu.state] || hu.state;
+    rows.push(el('div', { class: hu.state === 'done' ? 'notice good' : busy ? 'notice' : 'problem' }, label +
+      (hu.stuck ? ' The hub’s update helper didn’t start. On the hub, run: sudo systemctl enable --now tvctl-hub-update.path' : '')));
+    if (hu.state !== 'done' && hu.log && hu.log.length) rows.push(el('pre', { class: 'log' }, hu.log.join('\n')));
+  }
+  if (behind.length) rows.push(el('div', { class: 'update-row' },
+    el('div', {}, el('strong', {}, `${behind.length} TV${behind.length > 1 ? 's' : ''} not on the hub’s version`),
+      el('div', { class: 'sub' }, behind.map(d => `${d.label} (${d.status.version})`).join(', '))),
+    el('button', { class: 'push-right', disabled: !behind.some(d => d.online), onclick: updateAllTVs }, `Update TVs to ${state.version}`)));
+  if (byHand.length) rows.push(el('div', { class: 'sub update-row' },
+    `${byHand.map(d => d.label).join(', ')} ${byHand.length > 1 ? 'have a version' : 'has a version'} that can’t update from here. ` +
+    'Update it by hand once (see the README); after that, it updates from here.'));
+  box.replaceChildren(el('div', { class: 'card updates' }, el('h2', {}, 'Updates'), rows));
+}
+
+function checkUpdates() { attempt(() => api('/api/updates/check', {}), 'Checked GitHub for updates.'); }
+
+function updateHub(v) {
+  if (!confirm(`Update the hub to tvctl ${v}? The dashboard goes away for about a minute while the hub restarts. If the new version doesn’t start, the hub goes back to ${state.version} by itself. Update the TVs afterwards.`)) return;
+  attempt(() => api('/api/updates/hub', { version: v }), `Updating the hub to ${v}…`);
+}
+
+function rollbackHub() {
+  const v = state.updates.hub_previous;
+  if (!confirm(`Roll the hub back to tvctl ${v}? The dashboard goes away for about a minute.`)) return;
+  attempt(() => api('/api/updates/hub', { rollback: true }), `Rolling the hub back to ${v}…`);
+}
+
+function updateAllTVs() {
+  if (!confirm(`Update every online TV to tvctl ${state.version}? Each one shows the update on its screen for about a minute.`)) return;
+  attempt(async () => {
+    const r = await api('/api/updates/tvs', {});
+    if (!r.count) throw new Error('No online TV needs updating.');
+  }, 'Update sent to the TVs.');
 }
 
 function closePanel(c) { c.mode = null; c.quick.replaceChildren(); c.panel.replaceChildren(); }
@@ -911,9 +1032,14 @@ function send(job, full, thumb) {
 
 // ---------------------------------------------------------------- start
 
+let loadedVersion = null;  // the hub version this page came from
+
 async function refresh() {
   try { state = await api('/api/state'); }
   catch (e) { return; }
+  if (loadedVersion && state.version !== loadedVersion) return location.reload();  // the hub was updated
+  loadedVersion = state.version;
+  renderUpdates();
   renderTVs();
   renderSets(false);
   $('#foot').textContent = `tvctl ${state.version} · hub “${state.hub ? state.hub.name : ''}” · ` +

@@ -181,10 +181,40 @@ the address shown on its TV.
 
 ### Updating
 
-Copy the new files over and run the same setup command again (`setup-hub.sh` or
-`setup-hub-windows.ps1` on the hub, `setup.sh` on each Pi). Links and passwords are kept.
-Update the hub and every Pi together. The hub's version is at the bottom of the dashboard,
-and a Pi on a different version says *needs updating* on its card.
+From version 3.2, you update from the dashboard. New versions come from this project's
+[GitHub Releases](https://github.com/CarsonKopec/pitv/releases): the hub checks every 6
+hours, or when you click **Check for updates** in the **Updates** box at the top of the TVs
+tab.
+
+1. Click **Update hub to …**. The hub downloads the release, checks that it starts, keeps
+   the version it has, installs the new one and restarts. The dashboard goes away for about
+   a minute and comes back on the new version. If the new version doesn't answer within a
+   minute, the hub goes back to the one before by itself.
+2. Click **Update TVs to …** (or **Update to …** on one TV's card). Each Pi gets the hub's
+   version over the encrypted link, so the Pis don't need internet access. Its TV shows the
+   update's log on screen as it goes, and so does its card. If something fails, the log stays
+   on that TV for 10 minutes and on its card, and the Pi keeps its old version. If the new
+   version doesn't check in with the hub within 3 minutes after restarting, the Pi goes back
+   to the one before by itself, and its TV shows what happened.
+3. **Roll back** (for the hub in the Updates box, for a Pi on its card) goes back to the
+   version that was there before the last update.
+
+What's needed for that:
+
+- **The hub** needs internet access to reach GitHub, and `setup-hub.sh` from version 3.2 or
+  newer run once: that sets up the small helper that installs updates as root (the hub runs as
+  its own user and can't change its own program). A Windows hub can't update itself yet:
+  download the release and run `setup-hub-windows.ps1` again; it still updates the TVs.
+- **Each Pi** needs version 3.2 or newer installed once by hand. Until then its card says it
+  can't update from here.
+
+Updating by hand works as before: download the files and run the same setup command again
+(`setup-hub.sh` or `setup-hub-windows.ps1` on the hub, `setup.sh` on each Pi). Links and
+passwords are kept. Update the hub first, then the Pis.
+
+To publish a new version: change `VERSION` in `tvctl.py`, then make a GitHub release whose
+tag is that version with a `v` in front (`v3.3`). Releases marked as pre-releases or drafts
+aren't offered. Set `TV_UPDATE_CHECK=off` on the hub to stop it checking GitHub by itself.
 
 **Updating from version 2.x** (password pairing): update the hub first. A Pi that was the
 hub: run `sudo bash setup-hub.sh` on it once, so the hub moves to its own user. Then run
@@ -248,6 +278,12 @@ each Pi, for example `sudo tvctl set-hub 192.168.0.56`.
 What it doesn't cover: the **dashboard** in your browser is protected by its password but
 is plain HTTP, and the hub stores the pictures as normal files (it has to show them on the
 dashboard). Keep the dashboard on your own network (see *Good to know*).
+
+**Updates** run code as root on the hub and on every Pi, so whoever can publish a release on
+the GitHub repository, or knows the dashboard password and can reach it, can change what
+runs on them. The hub only installs releases from that one repository, downloaded over
+HTTPS, and each Pi only takes its update from its own hub, over the encrypted link and with
+a checksum for each file. Keep two-factor sign-in on the GitHub account.
 
 **Network ports**, if you have a firewall between the hub and the Pis:
 
@@ -329,6 +365,16 @@ It checks the hub's key first, so it only switches to the hub this Pi is linked 
 says something else answered there, the hub was reinstalled without its old data folder:
 run `sudo tvctl unlink` and link the Pi again.
 
+**The hub is behind a proxy such as Cloudflare or nginx** (for example, the dashboard is at
+`https://tv.example.org`). The Pis can use that address too, with
+`sudo tvctl set-hub https://tv.example.org`: the link is end-to-end encrypted, so the proxy
+only passes sealed messages along. The proxy has to pass everything under `/api/player/` on
+to the hub. If `sudo tvctl check` says something "answered 403 Forbidden instead of the hub",
+the proxy refused the Pi. Versions before 3.2 sent Python's default User-Agent, which
+Cloudflare's *Browser Integrity Check* refuses (its error 1010): update the Pi. Where the Pi
+can reach the hub's own address on your network, that's simpler and keeps working when the
+internet is down.
+
 **A TV shows "Offline" on the dashboard.** The Pi has no power, no network, or can't reach
 the hub. On that Pi, run `sudo tvctl check`. On a Windows hub, check that the computer is
 awake and its network is set to Private.
@@ -374,8 +420,8 @@ without any hardware. See [tests/README.md](tests/README.md).
 On Linux or in the container:
 
 ```
-systemctl disable --now tvctl-hub
-rm /etc/systemd/system/tvctl-hub.service
+systemctl disable --now tvctl-hub tvctl-hub-update.path
+rm /etc/systemd/system/tvctl-hub.service /etc/systemd/system/tvctl-hub-update.*
 userdel lobbytv
 ```
 

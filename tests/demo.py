@@ -41,7 +41,7 @@ def start(args, env, log_name):
 
 
 # ---- the hub
-hub_env = dict(os.environ, TV_PASSWORD="demo", TV_HUB_NAME="demo-hub", TV_DISCOVERY_PORT=str(DISCOVERY),
+hub_env = dict(os.environ, TV_PASSWORD="demo", TV_HUB_NAME="demo-hub", TV_DISCOVERY_PORT=str(DISCOVERY), TV_UPDATE_CHECK="off",
                TV_BEACON_TO=",".join(f"127.0.0.1:{b}" for _, _, b, _ in PIS), PYTHONIOENCODING="utf-8")
 hub = start(["hub", str(HUB_PORT), "--data", os.path.join(root, "hub")], hub_env, "hub.log")
 

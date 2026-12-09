@@ -32,7 +32,7 @@ line per suite and, for a failure, the checks that failed. Options:
 
 A single suite also runs on its own, for example `python tests/test_linking.py`.
 
-The suites use ports 18766–18834 and 47812 on `127.0.0.1`, so run one copy at a time, and
+The suites use ports 18750–18834 and 47812 on `127.0.0.1`, so run one copy at a time, and
 not while `demo.py` is running.
 
 | Suite | What it checks | Needs Pillow |
@@ -44,6 +44,7 @@ not while `demo.py` is running.
 | `linking` | Discovery, link codes, the encrypted link, and attacks on it: wrong codes and lockout, nothing readable on the wire, replayed, changed or forged messages, a fake hub, the hub moving to a new address, removing and re-linking, two Pis with the same name, Add by IP | yes |
 | `features` | The dashboard end to end: picture sets, uploads, schedules, event dates, Turn on/off now, logins, and the hub keeping its data | yes |
 | `restart` | Restart Pi: the command arrives once, no restart loops, clear refusals | yes |
+| `updates` | Updates from GitHub Releases (a stand-in GitHub on this computer): the hub downloads and checks a release, its helper installs it and goes back if it doesn't start; a Pi installs the hub's version, shows the log on its screen and goes back if it doesn't check in; bad checksums; Roll back | yes |
 
 ## Trying the dashboard without a Pi
 

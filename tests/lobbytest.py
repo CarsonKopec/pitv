@@ -4,7 +4,7 @@ Every suite runs a real hub and simulated Pis inside this computer: a file stand
 Pi's screen and fake_cec.py for cec-ctl, so no Pi, TV or other network device is needed.
 Announcements and beacons go to 127.0.0.1 only, never out on the network.
 """
-import json, os, sys, tempfile
+import json, os, shutil, sys, tempfile
 from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -49,10 +49,16 @@ def simulated_pi(tmp, fill=0):
     marker, helper = os.path.join(tmp, "reboots.txt"), os.path.join(tmp, "fake_reboot.py")
     with open(helper, "w") as f:
         f.write("import sys\nopen(sys.argv[1], 'a').write('reboot\\n')\n")
+    # An update installs into TV_LIB: a copy here, never this checkout. And no asking the real GitHub.
+    lib = os.path.join(tmp, "lib")
+    os.makedirs(lib, exist_ok=True)
+    for name in ("tvctl.py", "dashboard.html"):
+        shutil.copy(os.path.join(SRC, name), os.path.join(lib, name))
     sim = SimpleNamespace(fb=fb, fbsys=fbsys, cec_state=os.path.join(tmp, "cec.json"), reboots=marker,
-                          reboot_cmd=command(sys.executable, helper, marker))
+                          reboot_cmd=command(sys.executable, helper, marker), lib=lib)
     os.environ.update(TV_FB=fb, TV_FB_SYS=fbsys, TV_CEC_CMD=FAKE_CEC, FAKE_CEC_STATE=sim.cec_state,
-                      TV_REBOOT_CMD=sim.reboot_cmd, TV_ENV_FILE=os.path.join(tmp, "no-such-env-file"))
+                      TV_REBOOT_CMD=sim.reboot_cmd, TV_ENV_FILE=os.path.join(tmp, "no-such-env-file"),
+                      TV_LIB=lib, TV_UPDATE_CHECK="off", TV_UPDATE_API="http://127.0.0.1:9")
     os.environ.pop("TV_PASSWORD", None)
     return sim
 

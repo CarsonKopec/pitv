@@ -78,6 +78,17 @@ check("set-hub: moves to the hub's address after checking it",
       pi.set_hub("127.0.0.1:18796") == 0 and tvctl._read_json(pi.link_path, {}).get("url") == real)
 pi.sync()
 check("and the Pi checks in there", pi.hub_error == "", pi.hub_error)
+check("set-hub: a whole URL is kept as given, without a / at the end",
+      pi.set_hub("http://127.0.0.1:18796/") == 0 and pi.link["url"] == "http://127.0.0.1:18796", pi.link["url"])
+pi.link["url"] = "http://127.0.0.1:18796/"  # typed into link.json by hand
+pi.channel = None
+pi.sync()
+check("a / at the end of the hub's address doesn't matter", pi.hub_error == "", pi.hub_error)
+pi.link["url"] = real
+call("/api/state", headers={"Host": "tv.example.test", "X-Forwarded-Proto": "https"})  # through a proxy like Cloudflare
+pi.sync()
+check("through an HTTPS proxy, the Pi learns the https:// address",
+      pi.link["urls"][:1] == ["https://tv.example.test"], pi.link.get("urls"))
 if os.name == "posix":
     for path in (os.path.join(TMP, "hub", "identity.key"), os.path.join(TMP, "pi", "identity.key")):
         mode = stat.S_IMODE(os.stat(path).st_mode)

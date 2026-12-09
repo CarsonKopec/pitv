@@ -20,6 +20,7 @@ usage:
   sudo tvctl set-hub ADDRESS       the hub moved: reach it at ADDRESS (checked to be the same hub)
   sudo tvctl on | off | status     control this Pi's TV by hand
   sudo tvctl show PICTURE | blank  draw on this Pi's screen by hand
+  (tvctl selftest, update-guard and hub-update are run by updates from the dashboard)
 
 settings (environment, or KEY=value lines in /etc/tvctl.env):
   TV_PASSWORD   the dashboard password (otherwise read from the hub's DATA/password file)
@@ -36,6 +37,7 @@ beacon, and link requests).
 import base64
 import hashlib
 import hmac
+import io
 import json
 import os
 import platform
@@ -47,6 +49,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import urllib.error
@@ -56,8 +59,16 @@ from datetime import datetime, timedelta
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.1"
+VERSION = "3.2"
 HERE = os.path.dirname(os.path.realpath(__file__))
+UPDATE_REPO = os.environ.get("TV_UPDATE_REPO", "CarsonKopec/pitv")  # releases on GitHub come from here
+UPDATE_API = os.environ.get("TV_UPDATE_API", "https://api.github.com").rstrip("/")
+UPDATE_FILES = ("tvctl.py", "dashboard.html")
+UPDATE_CHECK_SECONDS = 6 * 3600
+GUARD_SECONDS = 180        # a Pi's new version must check in with the hub by then, or it goes back
+UPDATE_SHOW_SECONDS = 600  # how long a failed update's log stays on the TV
+HUB_UPDATER_UNIT = "/etc/systemd/system/tvctl-hub-update.path"  # set up by setup-hub.sh
+USER_AGENT = f"tvctl/{VERSION}"  # proxies such as Cloudflare refuse Python's default one
 
 CEC_CMD = shlex.split(os.environ.get("TV_CEC_CMD", "cec-ctl"))
 CEC_DEV = os.environ.get("TV_CEC_DEV", "/dev/cec0")
@@ -341,9 +352,11 @@ def blank_screen():
 WHITE, MUTED, ACCENT, WARN = (240, 242, 246), (150, 160, 178), (120, 165, 255), (255, 190, 90)
 
 
-def _font(size, bold=False):
+def _font(size, bold=False, mono=False):
     from PIL import ImageFont
-    names = (["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "DejaVuSans-Bold.ttf", "arialbd.ttf"]
+    names = (["/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "DejaVuSansMono.ttf", "consola.ttf", "cour.ttf"]
+             if mono else
+             ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "DejaVuSans-Bold.ttf", "arialbd.ttf"]
              if bold else
              ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "DejaVuSans.ttf", "arial.ttf"])
     for name in names:
@@ -374,6 +387,36 @@ def show_message(lines):
         if text:
             draw.text(((width - (box[2] - box[0])) // 2 - box[0], y - box[1]), text, font=font, fill=colour)
         y += box[3] - box[1] + gap
+    _write_fb(_pack(screen, bpp), width, height, bpp, stride)
+
+
+def show_log(title, lines, colour=WHITE, note=""):
+    """A console screen: a title, then the latest log lines (what an update shows on the TV)."""
+    from PIL import Image, ImageDraw
+    width, height, bpp, stride = _fb_geometry()
+    screen = Image.new("RGB", (width, height), (12, 14, 18))
+    draw = ImageDraw.Draw(screen)
+    scale = min(width / 1920, height / 1080)
+    margin, y = round(90 * scale), round(70 * scale)
+    mono = _font(max(9, round(30 * scale)), mono=True)
+    draw.text((margin, y), title, font=_font(max(10, round(60 * scale)), True), fill=colour)
+    y += round(100 * scale)
+    if note:
+        draw.text((margin, y), note, font=_font(max(10, round(34 * scale))), fill=MUTED)
+        y += round(64 * scale)
+    try:
+        char = draw.textlength("M", font=mono)
+    except AttributeError:  # Pillow older than 8
+        char = 18 * scale
+    per_line = max(20, int((width - 2 * margin) / max(1, char)))
+    rows = []
+    for text in lines:
+        text = str(text)
+        rows += [text[i:i + per_line] for i in range(0, len(text), per_line)] or [""]
+    line_height = round(42 * scale)
+    for text in rows[-max(1, (height - y - margin) // line_height):]:
+        draw.text((margin, y), text, font=mono, fill=WARN if "FAILED" in text else (205, 214, 228))
+        y += line_height
     _write_fb(_pack(screen, bpp), width, height, bpp, stride)
 
 
@@ -674,7 +717,7 @@ def _hub_urls(urls):
     """The addresses a hub gave for itself, if they look like ones it makes."""
     if not isinstance(urls, list):
         return []
-    ok = re.compile(r"http://([A-Za-z0-9.\-]+|\[[0-9A-Fa-f:.]+\]):\d{1,5}")
+    ok = re.compile(r"https?://([A-Za-z0-9.\-]+|\[[0-9A-Fa-f:.]+\])(:\d{1,5})?(/[A-Za-z0-9._~\-/]*[A-Za-z0-9._~\-])?")
     return _unique(u for u in urls if isinstance(u, str) and ok.fullmatch(u))[:6]
 
 
@@ -784,6 +827,14 @@ class Player:
             self.link = _read_json(self.link_path, None)
         except ValueError:
             self.link = None
+        if self.link and isinstance(self.link.get("url"), str):
+            self.link["url"] = self.link["url"].rstrip("/")  # typed by hand with a / at the end
+        self.update_path = os.path.join(self.cache, "update.json")  # the last update or roll back
+        try:
+            self.update_state = _read_json(self.update_path, None)
+        except ValueError:
+            self.update_state = None
+        self.previous = _previous_version(_lib())  # the version Roll back goes to
         self.config_path = os.path.join(self.cache, "config.json")
         try:
             self.config = _read_json(self.config_path, None)
@@ -975,8 +1026,8 @@ class Player:
     # --- talking to the hub
 
     def _post(self, path, body, url=None, timeout=15):
-        req = urllib.request.Request((url or self.link["url"]) + path, data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"})
+        req = urllib.request.Request((url or self.link["url"]).rstrip("/") + path, data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json", "User-Agent": USER_AGENT})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.load(r)
@@ -1048,9 +1099,10 @@ class Player:
         ch = self.channel
         ch.n += 1
         n = ch.n
-        req = urllib.request.Request(self.link["url"] + "/api/player/call",
+        req = urllib.request.Request(self.link["url"].rstrip("/") + "/api/player/call",
                                      data=n.to_bytes(8, "big") + ch.seal(n, json.dumps(op).encode()),
-                                     headers={"Content-Type": "application/octet-stream", "X-Session": ch.sid})
+                                     headers={"Content-Type": "application/octet-stream", "X-Session": ch.sid,
+                                              "User-Agent": USER_AGENT})
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 data = r.read()
@@ -1090,6 +1142,13 @@ class Player:
             if config != self.config:
                 _write_json(self.config_path, config)
                 self.config, changed = config, True
+            st = self.update_state
+            if st and st.get("state") == "trying" and st.get("to") == VERSION:
+                st["state"] = "done"
+                st["log"].append(f"{datetime.now():%H:%M:%S}  tvctl {VERSION} checked in with the hub: done")
+                self._save_update(st)
+                log(f"{st['action']} to {VERSION} done")
+                changed = True
             if command and command.get("id") and command["id"] != self.done_command:
                 self._carry_out(command)
         except NotLinked:
@@ -1101,7 +1160,8 @@ class Player:
         except LinkError as e:
             error = str(e)
         except urllib.error.HTTPError as e:
-            error = f"the hub answered {e.code} {e.reason}"
+            error = (f"something at {self.link['url']} answered {e.code} {e.reason} instead of the hub "
+                     "(a proxy in between? see  sudo tvctl check)")
         except (OSError, ValueError) as e:
             error = f"can't reach the hub at {self.link['url']}: {getattr(e, 'reason', e)}"
         if error != self.hub_error:
@@ -1120,6 +1180,10 @@ class Player:
                 os.fsync(f.fileno())
         except OSError as e:
             return self._restart_failed(f"can't save to {self.done_path} ({e.strerror or e})")
+        if command.get("action") == "update":
+            return self._update(command)
+        if command.get("action") == "rollback":
+            return self._rollback(command)
         if command.get("action") != "restart":
             return
         log("restarting the Pi, as asked from the dashboard")
@@ -1131,6 +1195,150 @@ class Player:
             self.restart_error = ""
         except Exception as e:
             self._restart_failed(e)
+
+    # --- updates (see "updates" further down for how they work)
+
+    def _update(self, command):
+        to, sha = str(command.get("version", "")), command.get("files")
+        state = {"id": command["id"], "action": "update", "from": VERSION, "to": to, "state": "working",
+                 "at": _now_iso(), "log": []}
+        say = self._updater(state, f"Updating to tvctl {to}")
+        lib, old = _lib(), None
+        try:
+            if not re.fullmatch(r"\d+(\.\d+){1,2}", to) or not isinstance(sha, dict) or set(sha) != set(UPDATE_FILES):
+                raise ValueError("the hub's update message didn't make sense")
+            say(f"tvctl {VERSION} is installing tvctl {to} from the hub '{self.link['name']}'")
+            files = {}
+            for name in UPDATE_FILES:
+                say(f"downloading {name} over the encrypted link")
+                data = self._call({"op": "update-file", "name": name})
+                if hashlib.sha256(data).hexdigest() != sha[name]:
+                    raise ValueError(f"{name} didn't match its checksum")
+                files[name] = data
+            _check_bundle(files, to)
+            stage = os.path.join(self.cache, "update")
+            shutil.rmtree(stage, ignore_errors=True)
+            os.makedirs(stage)
+            for name, data in files.items():
+                with open(os.path.join(stage, name), "wb") as f:
+                    f.write(data)
+            say("checking that the new version starts")
+            _selftest(os.path.join(stage, "tvctl.py"), "player", to)
+            say(f"keeping tvctl {VERSION} in {os.path.join(lib, 'previous')}, to roll back to")
+            old = _read_files(lib)
+            _install(lib, files)
+            self.previous = VERSION
+            state["state"] = "trying"
+            say(f"installed. Restarting on tvctl {to}: if it doesn't check in with the hub within "
+                f"{GUARD_SECONDS // 60} minutes, this Pi goes back to tvctl {VERSION} by itself")
+            self._start_guard(lib, command["id"])
+            self._restart_self()
+        except Exception as e:
+            if old:  # installed, but couldn't start on it: put the old version back
+                try:
+                    _install(lib, old, keep_previous=False)
+                except OSError:
+                    pass
+            self._update_failed(state, e)
+
+    def _rollback(self, command):
+        lib = _lib()
+        files = _read_files(os.path.join(lib, "previous"))
+        to = _version_of(files.get("tvctl.py", b""))
+        state = {"id": command["id"], "action": "rollback", "from": VERSION, "to": to, "state": "working",
+                 "at": _now_iso(), "log": []}
+        say = self._updater(state, f"Rolling back to tvctl {to}")
+        try:
+            if not to:
+                raise ValueError("there's no earlier version saved on this Pi")
+            _check_bundle(files, to)
+            say(f"going back from tvctl {VERSION} to tvctl {to}")
+            _install(lib, files, keep_previous=False)
+            state["state"] = "trying"
+            say(f"restarting on tvctl {to}")
+            self._restart_self()
+        except Exception as e:
+            self._update_failed(state, e)
+
+    def _updater(self, state, title):
+        """say(text): log a step of an update, on the dashboard and on the TV."""
+        def say(text):
+            log(f"{state['action']}: {text}")
+            state["log"].append(f"{datetime.now():%H:%M:%S}  {text}")
+            self._save_update(state)
+            self._show_update(title, state["log"], ACCENT)
+            self._report()
+        return say
+
+    def _report(self):
+        """Tell the hub how things stand right now, so the dashboard follows an update as it goes."""
+        try:
+            self._call({"op": "sync", "status": self.status()})
+        except Exception:
+            pass
+
+    def _save_update(self, state):
+        state["log"] = state["log"][-60:]
+        self.update_state = state
+        try:
+            _write_json(self.update_path, state)
+        except OSError as e:
+            log(f"can't save {self.update_path}: {e}")
+
+    def _show_update(self, title, lines, colour, note=""):
+        self.picture = None  # draw the pictures again afterwards
+        try:
+            show_log(title, lines, colour, note)
+        except Exception as e:
+            log(f"couldn't show the update on the screen: {e}")
+
+    def _update_failed(self, state, why):
+        state["state"] = "failed"
+        state["shown"] = True
+        state["log"].append(f"{datetime.now():%H:%M:%S}  FAILED: {why}")
+        self._save_update(state)
+        log(f"{state['action']} failed: {why}")
+        self._show_update_problem(state)
+        self._report()
+
+    def _show_update_problem(self, state):
+        what = "Roll back" if state.get("action") == "rollback" else "Update"
+        title = (f"{what} failed: still on tvctl {VERSION}" if state.get("state") == "failed" else
+                 f"Update rolled back: back on tvctl {VERSION}")
+        self._show_update(title, state.get("log", []), WARN,
+                          f"The pictures come back in {UPDATE_SHOW_SECONDS // 60} minutes. This log is on the dashboard too.")
+        self.hold_until = time.monotonic() + UPDATE_SHOW_SECONDS
+
+    def _after_update(self):
+        """Just started: if that was after an update or roll back, carry on with it."""
+        st = self.update_state
+        if not st:
+            return
+        if st.get("state") == "trying" and st.get("to") != VERSION:
+            st["state"] = "failed"
+            st["log"].append(f"{datetime.now():%H:%M:%S}  FAILED: after the restart this Pi is still on tvctl {VERSION}")
+            self._save_update(st)
+        if st.get("state") == "trying":
+            log(f"running tvctl {VERSION} after the {st.get('action')}: checking in with the hub")
+        elif st.get("state") in ("failed", "rolled back") and not st.get("shown"):
+            st["shown"] = True
+            self._save_update(st)
+            self._show_update_problem(st)
+
+    def _start_guard(self, lib, uid):
+        """In GUARD_SECONDS, systemd runs the version this Pi is leaving: if the new one hasn't
+        checked in with the hub by then (it won't start, or can't reach the hub), it goes back."""
+        if not shutil.which("systemd-run"):
+            log("no systemd-run here, so no going back by itself if the new version fails")
+            return
+        subprocess.run(["systemd-run", "--quiet", "--collect", f"--unit=tvctl-update-guard-{uid}",
+                        f"--on-active={GUARD_SECONDS}", sys.executable, os.path.join(lib, "previous", "tvctl.py"),
+                        "update-guard", lib, self.cache, uid], check=True, capture_output=True, timeout=30)
+
+    def _restart_self(self):
+        """Start again as the newly installed program, in the same process (the service carries on)."""
+        sys.stdout.flush()
+        os.execv(sys.executable, [sys.executable, os.path.join(_lib(), "tvctl.py"), "player"])
 
     def _restart_failed(self, why):
         self.restart_error = f"couldn't restart: {why}"
@@ -1160,7 +1368,8 @@ class Player:
                 "until": until.isoformat(timespec="minutes") if until else None,
                 "picture": self.picture if self.picture not in (None, "blank") else None,
                 "problem": problem, "skew": self.skew, "clock": _now_iso(), "version": VERSION,
-                "started": self.started, "done_command": self.done_command, "system": self.system()}
+                "started": self.started, "done_command": self.done_command, "system": self.system(),
+                "can_update": True, "previous": self.previous, "update": _update_summary(self.update_state)}
 
     # --- deciding and doing
 
@@ -1293,6 +1502,7 @@ class Player:
         except Exception as e:
             log(f"CEC not ready yet (will retry): {e}")
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        self._after_update()
         if not self.link:
             log("not linked yet: waiting for the hub's Link request")
         self.start_background()
@@ -1327,6 +1537,11 @@ class Player:
         except LinkError as e:
             log(f"Problem: {e}")
             return 1
+        except urllib.error.HTTPError as e:
+            log(f"Problem: something at {self.link['url']} answered {e.code} {e.reason} instead of the hub. If that "
+                "address goes through a proxy such as Cloudflare or nginx, it has to pass everything under /api/player/ "
+                "on to the hub. Or use the hub's own address on your network:  sudo tvctl set-hub ADDRESS")
+            return 1
         except (OSError, ValueError) as e:
             log(f"Problem: can't reach the hub at {self.link['url']}: {getattr(e, 'reason', e)}")
             return 1
@@ -1339,16 +1554,20 @@ class Player:
         if not self.link:
             log("This Pi isn't linked yet, so there's no hub to move: link it from the dashboard.")
             return 1
+        # A bare address is the hub's own (port 8080, or the port it had); a whole URL is used as
+        # it is, for a hub behind a proxy such as https://tv.example.org (the link is end-to-end
+        # encrypted, so a proxy only ever passes along sealed messages).
+        whole = "://" in address
         try:
-            parts = urllib.parse.urlsplit(address if "://" in address else "http://" + address)
-            host, scheme = parts.hostname, parts.scheme
-            port = parts.port or urllib.parse.urlsplit(self.link["url"]).port or 8080
+            parts = urllib.parse.urlsplit(address if whole else "http://" + address)
+            host, scheme, path = parts.hostname, parts.scheme, parts.path.rstrip("/")
+            port = parts.port or (None if whole else urllib.parse.urlsplit(self.link["url"]).port or 8080)
         except ValueError:
             host = scheme = None
-        if not host or scheme != "http":
-            log(f"'{address}' isn't a hub address like 192.168.1.20 or http://192.168.1.20:8080")
+        if not host or scheme not in ("http", "https"):
+            log(f"'{address}' isn't a hub address like 192.168.1.20, http://192.168.1.20:8080 or https://tv.example.org")
             return 1
-        url = _url(host, port)
+        url = f"{scheme}://{f'[{host}]' if ':' in host else host}{f':{port}' if port else ''}{path}"
         try:
             self._handshake(url)
         except LinkError:
@@ -1488,6 +1707,10 @@ class Hub:
         self.nearby = {}    # Pi id -> a Pi announcing it wants linking; memory only
         self.linking = {}   # Pi id -> a link in progress (code on its TV); memory only
         self.ips, self.ips_at = [], 0.0
+        self.pi_updates = {}  # display name -> an update or roll back to send its Pi; memory only
+        self.data_dir = data_dir
+        self.own = None       # this hub's own program, which the Pis get when they update
+        self.lib = HERE       # where the hub's program is installed: what its updates replace
         secret_path = os.path.join(data_dir, "secret")
         if not os.path.exists(secret_path):
             with open(secret_path, "w") as f:
@@ -1533,8 +1756,9 @@ class Hub:
 
     # --- where Pis can reach the hub
 
-    def saw_browser(self, host_header):
-        """Remember the address people open the dashboard at: the Pis can likely reach it too."""
+    def saw_browser(self, host_header, forwarded_proto=""):
+        """Remember the address people open the dashboard at: the Pis can likely reach it too.
+        Through a proxy that says it took HTTPS (X-Forwarded-Proto), that's https://NAME."""
         try:
             host = urllib.parse.urlsplit("//" + str(host_header or "")[:200]).hostname or ""
         except ValueError:
@@ -1542,9 +1766,13 @@ class Hub:
         if not re.fullmatch(r"[a-z0-9.\-]+|[0-9a-f:.]+", host) or host in ("localhost", "::1", "0.0.0.0") \
                 or host.endswith(".localhost") or host.startswith("127."):
             return
-        if host != self.data.get("browser_host"):
+        if str(forwarded_proto).split(",")[0].strip().lower() == "https":
+            url = f"https://[{host}]" if ":" in host else f"https://{host}"
+        else:
+            url = _url(host, self.port)
+        if url != self.data.get("browser_url"):
             with self.lock:
-                self.data["browser_host"] = host
+                self.data["browser_url"] = url
                 self.save()
 
     def addresses(self):
@@ -1552,8 +1780,8 @@ class Hub:
         now = time.monotonic()
         if now - self.ips_at > 60 or not self.ips_at:
             self.ips, self.ips_at = _own_ips(), now
-        browser = self.data.get("browser_host")
-        return [_url(h, self.port) for h in _unique(([browser] if browser else []) + self.ips)][:5]
+        browser = self.data.get("browser_url")
+        return _unique(([browser] if browser else []) + [_url(ip, self.port) for ip in self.ips])[:5]
 
     # --- finding and linking Pis
 
@@ -1753,6 +1981,8 @@ class Hub:
             raise Problem(403, "This Pi isn't linked to this hub.", reason="not-linked")
         elif what == "sync":
             answer = self.sync(pid, op.get("status"), ip)
+        elif what == "update-file" and op.get("name") in UPDATE_FILES:
+            return s["channel"].seal(n, self._own_files()["files"][op["name"]])
         elif what == "picture" and ID_RE.fullmatch(str(op.get("id"))):
             try:
                 with open(self.picture_path(op["id"]), "rb") as f:
@@ -1804,6 +2034,11 @@ class Hub:
             if restart and restart["phase"] == "restarting" \
                     and self.status[name]["status"].get("done_command") != restart["id"]:
                 reply["command"] = {"id": restart["id"], "action": "restart"}
+            u = self.pi_updates.get(name)
+            if u and (self.status[name]["status"].get("done_command") == u["id"] or time.time() - u["at"] > 600):
+                del self.pi_updates[name]  # it has it (or never came for it)
+            elif u and "command" not in reply:
+                reply["command"] = {k: v for k, v in u.items() if k != "at"}
             return reply
 
     # --- restarting a Pi from the dashboard
@@ -1867,6 +2102,7 @@ class Hub:
                     "seen": datetime.fromtimestamp(seen).astimezone().isoformat(timespec="seconds") if seen else None,
                     "status": st.get("status") or {},
                     "restart": {"phase": restart["phase"], "at": restart["at"]} if restart else None,
+                    "update_sent": (self.pi_updates.get(name) or {}).get("action"),
                     "linked": d.get("pi") in self.data["pairings"],
                     "connecting": not seen and _age(self.data["pairings"].get(d.get("pi"), {}).get("linked")) < 120})
             for pid in [p for p, lk in self.linking.items() if now - lk["at"] > CODE_SECONDS]:
@@ -1877,7 +2113,166 @@ class Hub:
                       if not n["linked"] and (now - n["seen"] < n["keep"] or pid in self.linking)]
             sets = [{"id": sid, **s} for sid, s in self.data["sets"].items()]
             return {"displays": displays, "sets": sets, "nearby": nearby, "now": _now_iso(),
-                    "version": VERSION, "hub": {"name": self.name, "id": self.identity.id}}
+                    "version": VERSION, "hub": {"name": self.name, "id": self.identity.id},
+                    "updates": self._updates_state()}
+
+    # --- updates (see "updates" further down for how they work)
+
+    def check_releases(self):
+        """Ask GitHub which releases there are."""
+        try:
+            raw = _github(f"/repos/{UPDATE_REPO}/releases?per_page=20")
+            releases = []
+            for r in raw if isinstance(raw, list) else []:
+                m = re.fullmatch(r"v?(\d+(?:\.\d+){1,2})", str(r.get("tag_name", "")))
+                if r.get("draft") or r.get("prerelease") or not m:
+                    continue
+                releases.append({"version": m.group(1), "tag": m.group(0), "name": str(r.get("name") or "")[:100],
+                                 "notes": str(r.get("body") or "")[:4000],
+                                 "published": str(r.get("published_at") or "")[:10]})
+            releases.sort(key=lambda r: _version_key(r["version"]), reverse=True)
+            error = ""
+        except (OSError, ValueError, TypeError, AttributeError) as e:
+            releases, error = None, f"Couldn't check GitHub for updates: {getattr(e, 'reason', e)}"
+            log(error)
+        with self.lock:
+            u = self.data.setdefault("updates", {})
+            u["checked"], u["error"] = _now_iso(), error
+            if releases is not None:
+                u["releases"] = releases[:10]
+            self.save()
+        if error:
+            raise Problem(502, error)
+        return {"ok": True}
+
+    def _release(self, version):
+        """A release's files: downloaded from GitHub once, checked, and kept in DATA/updates/VERSION."""
+        folder = os.path.join(self.data_dir, "updates", version)
+        files = _read_files(folder)
+        try:
+            _check_bundle(files, version)
+            return files
+        except (ValueError, SyntaxError):
+            pass
+        rel = next((r for r in self.data.get("updates", {}).get("releases", []) if r["version"] == version), None)
+        if not rel:
+            raise Problem(404, f"There's no release {version} on GitHub. Click Check for updates and try again.")
+        try:
+            files = _release_tarball_files(_github(f"/repos/{UPDATE_REPO}/tarball/{rel['tag']}", raw=True))
+            _check_bundle(files, version)
+        except (OSError, ValueError, SyntaxError, tarfile.TarError) as e:
+            raise Problem(502, f"Couldn't use release {version} from GitHub: {getattr(e, 'reason', e)}")
+        updates = os.path.join(self.data_dir, "updates")
+        if os.path.isdir(updates):
+            for other in os.listdir(updates):
+                shutil.rmtree(os.path.join(updates, other), ignore_errors=True)
+        os.makedirs(folder, exist_ok=True)
+        for name, data in files.items():
+            with open(os.path.join(folder, name), "wb") as f:
+                f.write(data)
+        return files
+
+    def _hub_updater(self):
+        """'' if this hub can update itself from the dashboard, or why it can't."""
+        if os.path.exists(HUB_UPDATER_UNIT):
+            return ""
+        if os.name == "nt":
+            return ("This hub runs on Windows: to update it, download the release from GitHub and run "
+                    "setup-hub-windows.ps1 again. The TVs can still be updated from here.")
+        return "To update the hub from here, run  sudo bash setup-hub.sh  on it once (version 3.2 or newer)."
+
+    def _hub_update_state(self):
+        try:
+            st = _read_json(os.path.join(self.data_dir, "hub-update.json"), None)
+        except (ValueError, OSError):
+            return None
+        if not isinstance(st, dict):
+            return None
+        age = _age(st.get("at"))
+        if st.get("state") in ("waiting", "working"):
+            if st.get("state") == "waiting" and age > 120:
+                st["stuck"] = True
+            return st
+        return st if age < (900 if st.get("state") == "done" else 86400) else None
+
+    def request_hub_update(self, body):
+        """Update or roll back the hub: the root helper does it (see apply_hub_update)."""
+        why = self._hub_updater()
+        if why:
+            raise Problem(409, why)
+        st = self._hub_update_state()
+        if st and st.get("state") in ("waiting", "working") and not st.get("stuck"):
+            raise Problem(409, "The hub is already updating.")
+        if body.get("rollback"):
+            to = _previous_version(self.lib)
+            if not to:
+                raise Problem(409, "There's no earlier version saved on the hub to go back to.")
+            req = {"action": "rollback"}
+        else:
+            to = str(body.get("version", ""))
+            if not re.fullmatch(r"\d+(\.\d+){1,2}", to):
+                raise Problem(400, "Choose a version.")
+            self._release(to)
+            req = {"action": "update", "version": to}
+        _write_json(os.path.join(self.data_dir, "hub-update.json"),
+                    {"action": req["action"], "from": VERSION, "to": to, "state": "waiting", "at": _now_iso(),
+                     "log": [f"{datetime.now():%H:%M:%S}  waiting for the hub's update helper"]})
+        _write_json(os.path.join(self.data_dir, "update-request.json"), req)
+        log(f"hub {req['action']} to tvctl {to} asked for")
+        return {"ok": True}
+
+    def _own_files(self):
+        """What a Pi gets when it updates: this hub's own program, the version that's running."""
+        if self.own is None:
+            files = _read_files(HERE)
+            try:
+                _check_bundle(files, VERSION)
+            except (ValueError, SyntaxError) as e:
+                raise Problem(409, f"The hub's program files changed since it started ({e}). Restart the hub first.")
+            self.own = {"files": files, "sha": {n: hashlib.sha256(d).hexdigest() for n, d in files.items()}}
+        return self.own
+
+    def request_pi_update(self, name, rollback=False):
+        with self.lock:
+            self._display(name)
+            st = self.status.get(name) or {}
+            status = st.get("status") or {}
+            if not (st.get("seen") and time.time() - st["seen"] < ONLINE_SECONDS):
+                raise Problem(409, "That Pi is offline, so it can't get the message. Check its power and network.")
+            if not status.get("can_update"):
+                raise Problem(409, "That Pi's version can't update from here. Update it by hand once "
+                                   "(see the README); after that, it can.")
+            if (status.get("update") or {}).get("state") in ("working", "trying"):
+                raise Problem(409, "That Pi is already updating.")
+            if rollback and not status.get("previous"):
+                raise Problem(409, "That Pi has no earlier version saved to go back to.")
+        command = {"id": secrets.token_hex(4), "action": "rollback" if rollback else "update"}
+        if not rollback:
+            command.update(version=VERSION, files=self._own_files()["sha"])
+        with self.lock:
+            self.pi_updates[name] = {**command, "at": time.time()}
+        log(f"{command['action']} sent to {name}" + ("" if rollback else f" (tvctl {VERSION})"))
+        return {"ok": True}
+
+    def update_all_pis(self):
+        """Every online TV that can update and isn't on this hub's version."""
+        with self.lock:
+            names = [name for name, st in self.status.items() if name in self.data["displays"]
+                     and time.time() - st.get("seen", 0) < ONLINE_SECONDS
+                     and (st.get("status") or {}).get("can_update")
+                     and (st.get("status") or {}).get("version") != VERSION
+                     and ((st.get("status") or {}).get("update") or {}).get("state") not in ("working", "trying")]
+        for name in names:
+            self.request_pi_update(name)
+        return {"ok": True, "count": len(names)}
+
+    def _updates_state(self):
+        u = self.data.get("updates", {})
+        releases = u.get("releases", [])
+        return {"checked": u.get("checked"), "error": u.get("error", ""),
+                "newer": [r for r in releases if _version_key(r["version"]) > _version_key(VERSION)][:5],
+                "hub_updater": self._hub_updater(), "hub_previous": _previous_version(self.lib),
+                "hub_update": self._hub_update_state()}
 
     # --- picture sets
 
@@ -2076,7 +2471,7 @@ LOGIN_PAGE = """<!doctype html>
 
 class HubHandler(BaseHTTPRequestHandler):
     hub = None  # set by run_hub()
-    server_version = "tvctl-hub"
+    server_version = f"tvctl-hub/{VERSION}"
 
     def log_request(self, code="-", size="-"):
         if str(code)[:1] in "45":
@@ -2129,7 +2524,7 @@ class HubHandler(BaseHTTPRequestHandler):
             if path == "/":
                 return self._send(200, LOGIN_PAGE.replace("{error}", ""), "text/html; charset=utf-8")
             raise Problem(401, "Please log in again.")
-        hub.saw_browser(self.headers.get("Host"))
+        hub.saw_browser(self.headers.get("Host"), self.headers.get("X-Forwarded-Proto", ""))
 
         if path == "/":
             with open(os.path.join(HERE, "dashboard.html"), encoding="utf-8") as f:
@@ -2170,9 +2565,17 @@ class HubHandler(BaseHTTPRequestHandler):
             if action:
                 return self._json(hub.delete_picture(pid))
             return self._json(hub.update_picture(pid, self._json_body()))
-        m = re.fullmatch(r"/api/displays/([A-Za-z0-9._-]{1,63})(/override|/forget|/restart)?", path)
+        if path == "/api/updates/check":
+            return self._json(hub.check_releases())
+        if path == "/api/updates/hub":
+            return self._json(hub.request_hub_update(self._json_body()))
+        if path == "/api/updates/tvs":
+            return self._json(hub.update_all_pis())
+        m = re.fullmatch(r"/api/displays/([A-Za-z0-9._-]{1,63})(/override|/forget|/restart|/update|/rollback)?", path)
         if m:
             name, action = m.groups()
+            if action in ("/update", "/rollback"):
+                return self._json(hub.request_pi_update(name, rollback=action == "/rollback"))
             if action == "/override":
                 return self._json(hub.set_override(name, self._json_body()))
             if action == "/forget":
@@ -2337,10 +2740,268 @@ def run_hub(port, data_dir=None, log_file=False):
     if threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     threading.Thread(target=_listen_for_pis, args=(hub, DISCOVERY_PORT), daemon=True).start()
+    threading.Thread(target=_check_updates_loop, args=(hub,), daemon=True).start()
     threading.Thread(target=_send_beacon, args=(hub, _targets(os.environ.get("TV_BEACON_TO"), BEACON_PORT)),
                      daemon=True).start()
     log(f"tvctl {VERSION} hub '{hub.name}' (id {hub.identity.id}) on port {port}, data: {data_dir}")
     server.serve_forever()
+
+
+# ---------------------------------------------------------------- updates
+#
+# Releases come from GitHub (UPDATE_REPO): the hub checks every few hours, or when you click
+# Check for updates. The hub runs as its own user and can't write its program files, so a
+# small root helper installs a release for it (tvctl-hub-update.path and .service, set up by
+# setup-hub.sh): the hub downloads and checks the release, then leaves a request in its data
+# folder for the helper. The Pis get the version the hub runs, over the encrypted link, with
+# a checksum for each file. Before installing, the new version has to start (`selftest`).
+# Everything keeps the version before in previous/ next to the program, for Roll back, and
+# goes back by itself if the new version doesn't come up: the hub within a minute, a Pi
+# if it hasn't checked in with the hub within GUARD_SECONDS (systemd runs `update-guard`
+# from the version it left).
+
+def _lib():
+    """The folder this program is installed in: what an update replaces."""
+    return os.environ.get("TV_LIB") or HERE
+
+
+def _version_key(version):
+    return tuple(int(x) for x in re.findall(r"\d+", str(version))[:3])
+
+
+def _version_of(source):
+    if isinstance(source, bytes):
+        source = source.decode("utf-8", "replace")
+    m = re.search(r'^VERSION = "([0-9.]+)"', source, re.M)
+    return m.group(1) if m else None
+
+
+def _read_files(folder):
+    files = {}
+    for name in UPDATE_FILES:
+        try:
+            with open(os.path.join(folder, name), "rb") as f:
+                files[name] = f.read()
+        except OSError:
+            pass
+    return files
+
+
+def _check_bundle(files, version):
+    """Raise unless files are a whole tvctl of that version that at least compiles."""
+    missing = [name for name in UPDATE_FILES if name not in files]
+    if missing:
+        raise ValueError(f"{', '.join(missing)} missing")
+    found = _version_of(files["tvctl.py"])
+    if found != version:
+        raise ValueError(f"its tvctl.py says version {found}, not {version}")
+    compile(files["tvctl.py"], "tvctl.py", "exec")
+
+
+def _previous_version(lib):
+    try:
+        with open(os.path.join(lib, "previous", "tvctl.py"), "rb") as f:
+            return _version_of(f.read())
+    except OSError:
+        return None
+
+
+def _write_file(path, data):
+    with open(path + ".new", "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(path + ".new", 0o755 if path.endswith(".py") else 0o644)
+    os.replace(path + ".new", path)
+
+
+def _install(lib, files, keep_previous=True):
+    """Put files in lib, first keeping what's there in lib/previous (what Roll back goes to)."""
+    if keep_previous:
+        previous = os.path.join(lib, "previous")
+        os.makedirs(previous, exist_ok=True)
+        for name, data in _read_files(lib).items():
+            _write_file(os.path.join(previous, name), data)
+    for name, data in files.items():
+        _write_file(os.path.join(lib, name), data)
+
+
+def _selftest(path, role, version):
+    """Start a downloaded tvctl.py far enough to know it works, before it replaces this one."""
+    r = subprocess.run([sys.executable, path, "selftest", role], capture_output=True, text=True,
+                       timeout=180, cwd=os.path.dirname(path))
+    if r.returncode != 0 or f"tvctl {version} ok" not in r.stdout:
+        raise RuntimeError("the new version didn't start: " +
+                           (_tail(r.stdout + r.stderr, 3) or f"exit code {r.returncode}"))
+
+
+def selftest(role):
+    """`tvctl selftest hub|player`: what an update runs with the new version before installing it."""
+    _need_crypto()
+    if role == "player":
+        import PIL.Image  # noqa: F401  (a Pi needs Pillow for its pictures)
+    print(f"tvctl {VERSION} ok")
+    return 0
+
+
+def _update_summary(state):
+    if not state:
+        return None
+    summary = {k: state.get(k) for k in ("id", "action", "state", "from", "to", "at")}
+    summary["log"] = state.get("log", [])[-30:]
+    return summary
+
+
+def _github(path, raw=False, limit=20_000_000):
+    req = urllib.request.Request(UPDATE_API + path, headers={"User-Agent": f"tvctl-hub/{VERSION}",
+                                                             "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=120 if raw else 30) as r:
+        data = r.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("the download is too big")
+    return data if raw else json.loads(data)
+
+
+def _release_tarball_files(data):
+    """tvctl.py and dashboard.html from a GitHub source tarball (its top folder is like pitv-3.2/)."""
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        for m in tar.getmembers():
+            parts = m.name.split("/")
+            if m.isfile() and len(parts) == 2 and parts[1] in UPDATE_FILES and m.size < 5_000_000:
+                files[parts[1]] = tar.extractfile(m).read()
+    return files
+
+
+def _check_updates_loop(hub):
+    if os.environ.get("TV_UPDATE_CHECK", "on").lower() in ("0", "off", "no", "false"):
+        return
+    time.sleep(60)
+    while True:
+        try:
+            hub.check_releases()
+        except Problem:
+            pass  # logged; the dashboard shows it
+        time.sleep(UPDATE_CHECK_SECONDS)
+
+
+def update_guard(lib, cache, uid):
+    """`tvctl update-guard LIB CACHE ID`: systemd runs this from the version a Pi just left,
+    GUARD_SECONDS after an update. If the new version hasn't checked in by then, go back."""
+    path = os.path.join(cache, "update.json")
+    try:
+        st = _read_json(path, None) or {}
+    except ValueError:
+        st = {}
+    if st.get("id") != uid or st.get("state") != "trying":
+        return 0  # it checked in
+    files = _read_files(os.path.join(lib, "previous"))
+    old = _version_of(files.get("tvctl.py", b""))
+    stamp = datetime.now().strftime("%H:%M:%S")
+    if old:
+        _install(lib, files, keep_previous=False)
+        st["state"] = "rolled back"
+        st["log"].append(f"{stamp}  FAILED: tvctl {st.get('to')} didn't check in with the hub within "
+                         f"{GUARD_SECONDS // 60} minutes, so this Pi went back to tvctl {old}")
+    else:
+        st["state"] = "failed"
+        st["log"].append(f"{stamp}  FAILED: the new version didn't check in, and there's no earlier version to go back to")
+    st["log"] = st["log"][-60:]
+    _write_json(path, st)
+    log(st["log"][-1])
+    _restart_player_service()
+    return 0
+
+
+def _restart_hub_service():
+    subprocess.run(["systemctl", "restart", "tvctl-hub.service"], check=False, timeout=120)
+
+
+def _hub_answers(port, version, seconds=60):
+    """Is the hub on this computer up, running that version? (Its Server header says.)"""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/favicon.ico", timeout=5) as r:
+                server = (r.headers.get("Server") or "").split(" ")[0]
+                if r.status == 204 and (server == f"tvctl-hub/{version}" or
+                                        server == "tvctl-hub" and _version_key(version) < (3, 2)):
+                    return True
+        except OSError:
+            pass
+        time.sleep(2)
+    return False
+
+
+def apply_hub_update(data_dir, port, lib=None):
+    """`tvctl hub-update`: the root helper. Installs the update (or roll back) the dashboard asked
+    for, restarts the hub, and goes back if the new version doesn't answer within a minute."""
+    lib = lib or HERE
+    request_path = os.path.join(data_dir, "update-request.json")
+    try:
+        req = _read_json(request_path, None)
+    except ValueError:
+        req = None
+    try:
+        os.remove(request_path)  # first, so a problem here can't start this again and again
+    except FileNotFoundError:
+        pass
+    if not isinstance(req, dict) or req.get("action") not in ("update", "rollback"):
+        return 0
+    status_path, owner = os.path.join(data_dir, "hub-update.json"), os.stat(data_dir)
+    st = {"action": req["action"], "from": VERSION, "to": None, "state": "working", "at": _now_iso(), "log": []}
+
+    def say(text):
+        log(f"hub {st['action']}: {text}")
+        st["log"].append(f"{datetime.now():%H:%M:%S}  {text}")
+        _write_json(status_path, st)
+        if hasattr(os, "chown"):
+            try:
+                os.chown(status_path, owner.st_uid, owner.st_gid)  # the hub (its own user) reads it
+            except OSError:
+                pass
+
+    try:
+        old = _read_files(lib)
+        if req["action"] == "update":
+            to = st["to"] = str(req.get("version", ""))
+            if not re.fullmatch(r"\d+(\.\d+){1,2}", to):
+                raise ValueError("no version given")
+            folder = os.path.join(data_dir, "updates", to)
+            files = _read_files(folder)
+            _check_bundle(files, to)
+            say(f"installing tvctl {to} on the hub, which runs tvctl {VERSION}")
+            say("checking that the new version starts")
+            _selftest(os.path.join(folder, "tvctl.py"), "hub", to)
+            say(f"keeping tvctl {VERSION} in {os.path.join(lib, 'previous')}, to roll back to")
+            _install(lib, files)
+        else:
+            files = _read_files(os.path.join(lib, "previous"))
+            to = st["to"] = _version_of(files.get("tvctl.py", b""))
+            if not to:
+                raise ValueError("there's no earlier version saved on the hub")
+            _check_bundle(files, to)
+            say(f"going back from tvctl {VERSION} to tvctl {to}")
+            _install(lib, files, keep_previous=False)
+        say("restarting the hub")
+        _restart_hub_service()
+        if _hub_answers(port, to):
+            st["state"] = "done"
+            say(f"the hub is running tvctl {to}")
+        elif req["action"] == "update":
+            say(f"FAILED: tvctl {to} didn't answer within a minute, so the hub goes back to tvctl {VERSION}")
+            _install(lib, old, keep_previous=False)
+            _restart_hub_service()
+            st["state"] = "rolled back"
+            say(f"back on tvctl {VERSION}" if _hub_answers(port, VERSION) else
+                f"tvctl {VERSION} didn't answer either: see  journalctl -u tvctl-hub")
+        else:
+            st["state"] = "failed"
+            say(f"FAILED: tvctl {to} didn't answer within a minute: see  journalctl -u tvctl-hub")
+    except Exception as e:
+        st["state"] = "failed"
+        say(f"FAILED: {e}")
+    return 0 if st["state"] == "done" else 1
 
 
 # ---------------------------------------------------------------- command line
@@ -2365,6 +3026,14 @@ def main(argv):
             if code == 0:
                 _restart_player_service()
             return code
+        elif cmd == "selftest":
+            return selftest(args[0] if args else "player")
+        elif cmd == "update-guard" and len(args) == 3:
+            return update_guard(*args)
+        elif cmd == "hub-update":
+            data_dir = args[args.index("--data") + 1] if "--data" in args else (
+                os.environ.get("TV_HUB_DATA") or _default_hub_data())
+            return apply_hub_update(data_dir, int(args[args.index("--port") + 1]) if "--port" in args else 8080)
         elif cmd == "on":
             log(tv_on())
         elif cmd == "off":

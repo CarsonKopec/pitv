@@ -20,6 +20,7 @@ SUITES = [  # name, needs Pillow, what it covers
     ("linking", True, "discovery, link codes, the encrypted link, and attacks on it"),
     ("features", True, "the dashboard's features end to end"),
     ("restart", True, "Restart Pi"),
+    ("updates", True, "updates from GitHub Releases, for the hub and the Pis, and Roll back"),
 ]
 
 
