@@ -1,0 +1,4 @@
+* text=auto
+# The Pi and Linux run these directly: keep Unix line endings even on a Windows checkout.
+*.sh text eol=lf
+*.py text eol=lf

@@ -1,0 +1,941 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lobby TVs</title>
+<style>
+  :root {
+    --bg: #f4f5f7; --card: #fff; --ink: #1d2330; --muted: #667085; --line: #e2e5ea;
+    --accent: #2457d6; --accent-soft: #eaf0ff; --good: #1f7a46; --good-soft: #e3f4ea;
+    --bad: #b93a3a; --bad-soft: #fbeaea; --warn: #9a5b00; --warn-soft: #fff3df;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { position: sticky; top: 0; z-index: 5; display: flex; flex-wrap: wrap; align-items: center;
+           gap: .6rem 1rem; padding: .6rem 1rem; background: var(--card); border-bottom: 1px solid var(--line); }
+  header h1 { margin: 0 auto 0 0; font-size: 1.1rem; }
+  nav { display: flex; gap: .2rem; padding: .2rem; border-radius: 999px; background: var(--bg); }
+  .tab { border: 0; border-radius: 999px; background: none; padding: .4rem 1.1rem; color: var(--muted); }
+  .tab.active { background: var(--card); color: var(--ink); font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,.1); }
+  header a { color: var(--muted); font-size: .9rem; }
+  main { max-width: 1120px; margin: 0 auto; padding: 1rem; }
+  h2 { margin: 0; font-size: 1.05rem; }
+  h3 { margin: .9rem 0 .4rem; font-size: .95rem; }
+  .sub { color: var(--muted); font-size: .88rem; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 1rem; }
+  .empty { text-align: center; padding: 2rem 1rem; }
+  .empty p { color: var(--muted); }
+  button, .button { font: inherit; cursor: pointer; border-radius: 8px; border: 1px solid #cfd4dc;
+           background: var(--card); color: var(--ink); padding: .45rem .85rem; display: inline-block; }
+  button:hover, .button:hover { border-color: #aab2bf; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.link { border: 0; background: none; color: var(--accent); padding: .3rem .2rem; }
+  .danger { color: var(--bad) !important; }
+  input, select { font: inherit; padding: .4rem .55rem; border: 1px solid #cfd4dc; border-radius: 8px;
+           background: #fff; color: var(--ink); }
+  .actions { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin-top: .75rem; }
+  .actions.end { justify-content: flex-end; }
+  .spacer { flex: 1; }
+  .field { display: grid; gap: .25rem; font-size: .9rem; color: var(--muted); }
+  .field input, .field select { color: var(--ink); }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; }
+
+  /* Nearby Pis */
+  .nearby { margin-bottom: 1rem; border: 1px solid #c9d6f5; }
+  .nearby-head { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem 1rem; }
+  .nearby-head h2 { margin-right: auto; }
+  .nearby-row { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center; padding: .75rem 0 .1rem;
+                margin-top: .65rem; border-top: 1px solid var(--line); }
+  .nearby-row > .who { flex: 1; min-width: 220px; }
+  .code-form { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: .5rem .7rem; align-items: center;
+               padding: .7rem .8rem; background: var(--accent-soft); border-radius: 10px; }
+  .code-form p { margin: 0; flex-basis: 100%; }
+  .code-form input { font-size: 1.35rem; letter-spacing: .2em; width: 7.4em; text-align: center;
+                     font-variant-numeric: tabular-nums; }
+  .listening { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .6rem; margin: 0 0 1rem; }
+  .dot { width: .55rem; height: .55rem; border-radius: 50%; background: var(--good); flex: none;
+         animation: pulse 2s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .25; } }
+  @media (prefers-reduced-motion: reduce) { .dot { animation: none; } }
+  .details { margin-top: .15rem; font-size: .8rem; color: var(--muted); }
+  .add-ip { margin-bottom: 1rem; }
+  .add-ip p { margin: 0; }
+
+  /* TVs */
+  .tv-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 1rem;
+             align-items: start; }
+  .tv-head { display: flex; align-items: flex-start; gap: .5rem; margin-bottom: .7rem; }
+  .tv-head > div { flex: 1; min-width: 0; }
+  .pill { font-size: .78rem; font-weight: 600; padding: .15rem .6rem; border-radius: 999px; white-space: nowrap; }
+  .pill.good { background: var(--good-soft); color: var(--good); }
+  .pill.bad { background: #eceef2; color: var(--muted); }
+  .pill.busy { background: var(--accent-soft); color: var(--accent); }
+  .screen { aspect-ratio: 16 / 9; background: #14161a; border-radius: 8px; overflow: hidden;
+            display: grid; place-items: center; color: #9aa1ad; font-size: .9rem; margin-bottom: .6rem; }
+  .screen img { width: 100%; height: 100%; object-fit: contain; grid-area: 1 / 1; }
+  .screen span { grid-area: 1 / 1; }
+  .status { font-weight: 600; }
+  .problem { margin-top: .5rem; padding: .45rem .6rem; border-radius: 8px; background: var(--warn-soft);
+             color: var(--warn); font-size: .88rem; }
+  .problem:empty { display: none; }
+  .notice { margin-top: .5rem; padding: .45rem .6rem; border-radius: 8px; background: var(--accent-soft);
+            color: var(--accent); font-size: .88rem; }
+  .notice.good { background: var(--good-soft); color: var(--good); }
+  .notice:empty { display: none; }
+  .push-right { margin-left: auto; }
+  .summary { margin-top: .8rem; padding-top: .7rem; border-top: 1px solid var(--line); font-size: .88rem; }
+  .summary ul { margin: .2rem 0 0; padding-left: 1.1rem; }
+  .panel { margin-top: .8rem; padding: .8rem; border-radius: 10px; background: #f8f9fb; border: 1px solid var(--line); }
+  .checks { display: flex; flex-wrap: wrap; gap: .3rem .9rem; margin: .4rem 0; }
+  .check { display: inline-flex; gap: .35rem; align-items: center; }
+  .block { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: .6rem; margin-bottom: .6rem; }
+  .days { display: flex; flex-wrap: wrap; gap: .25rem; margin-bottom: .5rem; }
+  .day { padding: .25rem .5rem; font-size: .85rem; border-radius: 6px; }
+  .day.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .times { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+
+  /* Pictures */
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; margin-bottom: 1rem; }
+  .toolbar p { margin: 0 auto 0 0; }
+  .set { margin-bottom: 1rem; }
+  .set-head { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .8rem; }
+  .used { margin-top: .3rem; }
+  .drop { margin: .8rem 0; padding: .9rem; border: 2px dashed var(--line); border-radius: 10px;
+          text-align: center; color: var(--muted); }
+  .drop details { margin-top: .5rem; font-size: .88rem; }
+  .drop details .times { justify-content: center; margin-top: .4rem; }
+  .set.dragover .drop { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+  .pics { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: .6rem; }
+  .pic { margin: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: #fff;
+         cursor: pointer; position: relative; }
+  .pic img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; background: #14161a; }
+  .pic figcaption { display: flex; flex-direction: column; gap: .15rem; padding: .3rem .45rem; font-size: .8rem; }
+  .pic .pname { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pic.ended img { opacity: .35; }
+  .pic.dragging { opacity: .4; }
+  .pic.drop-here { outline: 3px solid var(--accent); outline-offset: -3px; }
+  .badge { align-self: flex-start; font-size: .72rem; font-weight: 600; padding: .05rem .4rem; border-radius: 4px;
+           background: var(--accent-soft); color: var(--accent); }
+  .badge.ended { background: #eceef2; color: var(--muted); }
+  .badge.future { background: var(--warn-soft); color: var(--warn); }
+
+  /* dialog, uploads, toast */
+  dialog { border: 0; border-radius: 14px; padding: 0; width: min(640px, calc(100vw - 2rem)); }
+  dialog::backdrop { background: rgba(15, 20, 30, .5); }
+  dialog .big { display: block; width: 100%; aspect-ratio: 16 / 9; max-height: 40vh; object-fit: contain;
+                background: #14161a; }
+  .dlg-body { padding: 1rem; display: grid; gap: .75rem; }
+  .dlg-body p { margin: 0; }
+  #uploads { position: fixed; right: 1rem; bottom: 1rem; z-index: 10; width: min(360px, calc(100vw - 2rem));
+             max-height: 55vh; overflow: auto; background: var(--card); border: 1px solid var(--line);
+             border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,.15); padding: .75rem; }
+  #uploads ul { list-style: none; margin: .4rem 0 0; padding: 0; display: grid; gap: .5rem; }
+  #uploads li { display: grid; gap: .15rem; font-size: .85rem; }
+  #uploads li .up-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #uploads li.done .sub { color: var(--good); }
+  #uploads li.failed .sub { color: var(--bad); }
+  #uploads progress { width: 100%; height: 6px; }
+  #uploads li.done progress, #uploads li.failed progress { display: none; }
+  .toast { position: fixed; left: 50%; bottom: 1.2rem; transform: translateX(-50%); z-index: 20;
+           max-width: calc(100vw - 2rem); padding: .6rem 1rem; border-radius: 10px; background: #1d2330;
+           color: #fff; box-shadow: 0 8px 24px rgba(0,0,0,.2); }
+  .toast.bad { background: var(--bad); }
+  footer { text-align: center; color: var(--muted); font-size: .8rem; padding: 1rem 0 2rem; }
+  @media (max-width: 520px) { .two { grid-template-columns: 1fr; } main { padding: .75rem; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Lobby TVs</h1>
+  <nav>
+    <button class="tab" data-tab="tvs">TVs</button>
+    <button class="tab" data-tab="sets">Pictures</button>
+  </nav>
+  <a href="/logout">Log out</a>
+</header>
+<main>
+  <section id="tvs"><div id="nearby"></div><div id="add-ip"></div><div id="tv-list"></div></section>
+  <section id="sets" hidden></section>
+  <footer id="foot"></footer>
+</main>
+<dialog id="pic-dialog"></dialog>
+
+<script>
+'use strict';
+const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const $ = (sel, root = document) => root.querySelector(sel);
+let state = { displays: [], sets: [], nearby: [] };
+let tab = location.hash === '#pictures' ? 'sets' : 'tvs';
+let setsShown = '';          // the sets data the Pictures tab was last drawn from
+let dragging = null;         // picture being dragged to a new spot: {sid, pid}
+const tvCards = new Map();   // TV name -> its card and the parts that change
+const nearbyRows = new Map(); // Pi id -> its row under "Nearby Pis"
+const batchDates = {};       // set id -> {start, end} for the next uploads
+
+// ---------------------------------------------------------------- helpers
+
+function el(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === false || v == null) continue;
+    if (k === 'class') e.className = v;
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v === true ? '' : v);
+  }
+  for (const kid of kids.flat(Infinity)) if (kid != null && kid !== false) e.append(kid);
+  return e;
+}
+
+async function api(path, body) {
+  const opts = body === undefined ? {} : {
+    method: 'POST', body: JSON.stringify(body),
+    headers: { 'Content-Type': 'application/json', 'X-TV': '1' } };
+  const r = await fetch(path, opts);
+  if (r.status === 401) { location.reload(); throw new Error('Please log in again.'); }
+  let data;
+  try { data = await r.json(); } catch { data = {}; }
+  if (!r.ok) throw Object.assign(new Error(data.error || `The hub answered ${r.status}.`), { data, status: r.status });
+  return data;
+}
+
+let toastTimer;
+function toast(text, bad) {
+  document.querySelectorAll('.toast').forEach(t => t.remove());
+  const t = el('div', { class: 'toast' + (bad ? ' bad' : ''), role: 'status' }, text);
+  ($('dialog[open]') || document.body).append(t);  // an open dialog would cover it otherwise
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.remove(), bad ? 7000 : 3500);
+}
+
+async function attempt(work, done) {
+  try { await work(); if (done) toast(done); await refresh(); }
+  catch (e) { toast(e.message, true); }
+}
+
+const pad = n => String(n).padStart(2, '0');
+const today = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+const fmtDate = d => new Date(d + 'T12:00').toLocaleDateString([], { month: 'short', day: 'numeric' });
+function fmtTime(hhmm) {
+  const [h, m] = hhmm.split(':').map(Number);
+  return new Date(2000, 0, 1, h, m).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+}
+function fmtWhen(iso) {
+  const t = new Date(iso), now = new Date();
+  const time = t.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const days = Math.round((new Date(t.toDateString()) - new Date(now.toDateString())) / 864e5);
+  if (days === 0) return time;
+  if (days === 1) return 'tomorrow ' + time;
+  if (days > 1 && days < 7) return t.toLocaleDateString([], { weekday: 'long' }) + ' ' + time;
+  return t.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ', ' + time;
+}
+function ago(iso) {
+  const s = (Date.now() - new Date(iso)) / 1000;
+  if (s < 90) return 'just now';
+  if (s < 3600) return Math.round(s / 60) + ' min ago';
+  if (s < 86400 * 2) return Math.round(s / 3600) + ' h ago';
+  return Math.round(s / 86400) + ' days ago';
+}
+function fmtDays(days) {
+  const d = [...days].sort((a, b) => a - b);
+  if (d.length === 7) return 'Every day';
+  if (d.length >= 3 && d[d.length - 1] - d[0] === d.length - 1) return DAYS[d[0]] + '–' + DAYS[d[d.length - 1]];
+  return d.map(i => DAYS[i]).join(', ');
+}
+const fmtBlock = b => `${fmtDays(b.days)} ${fmtTime(b.start)}–${fmtTime(b.end)}`;
+const setName = id => (state.sets.find(s => s.id === id) || {}).name;
+function findPicture(pid) {
+  for (const s of state.sets) for (const p of s.pictures) if (p.id === pid) return { s, p };
+  return null;
+}
+function dateState(p) {
+  const t = today();
+  if (p.end && t > p.end) return { ended: true, label: 'Ended ' + fmtDate(p.end) };
+  if (p.start && t < p.start) return { future: true, label: 'From ' + fmtDate(p.start) + (p.end ? ' to ' + fmtDate(p.end) : '') };
+  if (p.end) return { label: 'Until ' + fmtDate(p.end) };
+  return {};
+}
+
+// ---------------------------------------------------------------- Nearby Pis (waiting to be linked)
+
+function fmtUptime(s) {
+  if (s < 3600) return `up ${Math.max(1, Math.round(s / 60))} min`;
+  if (s < 86400) return `up ${Math.round(s / 3600)} h`;
+  return `up ${Math.round(s / 86400)} days`;
+}
+function infoParts(i, all) {
+  return [i.model, all && i.os, i.temp_c != null && `${Math.round(i.temp_c)}°C`,
+    i.uptime_s != null && fmtUptime(i.uptime_s),
+    i.memory_mb && `${i.memory_mb >= 1000 ? (i.memory_mb / 1024).toFixed(1) + ' GB' : i.memory_mb + ' MB'} RAM`,
+    i.disk_free_gb != null && `${i.disk_free_gb} GB free`, all && i.screen && `screen ${i.screen}`,
+    all && i.mac && `MAC ${i.mac}`].filter(Boolean);
+}
+
+function renderNearby() {
+  const box = $('#nearby');
+  const list = state.nearby || [];
+  const ids = new Set(list.map(n => n.id));
+  for (const [id, r] of nearbyRows) if (!ids.has(id) && !r.open) { r.root.remove(); nearbyRows.delete(id); }
+  if (!list.length && ![...nearbyRows.values()].some(r => r.open)) {
+    nearbyRows.clear();
+    box.replaceChildren(el('div', { class: 'listening sub' }, el('span', { class: 'dot' }),
+      'Listening for new Pis. Set one up and it shows up here.',
+      el('button', { class: 'link', onclick: addByIP }, 'Add one by IP address')));
+    return;
+  }
+  let card = $('.nearby', box);
+  if (!card) {
+    card = el('div', { class: 'card nearby' },
+      el('div', { class: 'nearby-head' }, el('h2', {}, 'Nearby Pis'),
+        el('button', { class: 'link', onclick: addByIP }, 'Add one by IP address')),
+      el('p', { class: 'sub' }, 'These Pis are set up and waiting. Click Link, then type the code that appears on that Pi’s TV.'));
+    box.replaceChildren(card);
+  }
+  for (const n of list) {
+    let r = nearbyRows.get(n.id);
+    if (!r) { r = makeNearbyRow(n); nearbyRows.set(n.id, r); card.append(r.root); }
+    r.n = n;
+    r.name.textContent = n.name;
+    r.where.textContent = [n.ip, n.version && `tvctl ${n.version}`].filter(Boolean).join(' · ');
+    r.details.textContent = infoParts(n.info || {}, true).join(' · ');
+    r.relink.hidden = !n.relink;
+  }
+}
+
+function makeNearbyRow(n) {
+  const r = { open: false };
+  r.name = el('strong');
+  r.where = el('span', { class: 'sub' });
+  r.details = el('div', { class: 'details' });
+  r.relink = el('div', { class: 'details' }, 'This Pi was linked before. Linking it again replaces the old link.');
+  r.button = el('button', { class: 'primary', onclick: () => startLink(r) }, 'Link');
+  r.form = el('div');
+  r.root = el('div', { class: 'nearby-row' },
+    el('div', { class: 'who' }, r.name, ' ', r.where, r.details, r.relink), r.button, r.form);
+  return r;
+}
+
+async function startLink(r) {
+  r.button.disabled = true;
+  try {
+    await api(`/api/nearby/${r.n.id}/start`, {});
+    openCodeForm(r);
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    r.button.disabled = false;
+  }
+}
+
+function openCodeForm(r) {
+  r.open = true;
+  r.button.hidden = true;
+  const input = el('input', { inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: 7,
+                              placeholder: '000000', 'aria-label': 'Code shown on the TV' });
+  const go = el('button', { class: 'primary' }, 'Link');
+  const close = () => { r.open = false; r.button.hidden = false; r.form.replaceChildren(); renderNearby(); };
+  const submit = async () => {
+    if (input.value.replace(/\D/g, '').length !== 6) return toast('The code on the TV has 6 digits.', true);
+    go.disabled = true;
+    try {
+      const res = await api(`/api/nearby/${r.n.id}/link`, { code: input.value });
+      close();
+      toast(`Linked. “${res.name}” is now under your TVs, and its connection is end-to-end encrypted.`);
+      await refresh();
+    } catch (e) {
+      toast(e.message, true);
+      // a used-up or expired code, or linking paused: this code is done, start again with Link
+      if ((e.data && e.data.tries === 0) || e.status === 410 || e.status === 429) close();
+      else input.select();
+    } finally {
+      go.disabled = false;
+    }
+  };
+  go.addEventListener('click', submit);
+  input.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
+  r.form.replaceChildren(el('div', { class: 'code-form' },
+    el('p', {}, el('strong', {}, `Look at the TV for ${r.n.name}.`), ' It now shows a 6-digit code. Type it here:'),
+    input, go, el('button', { onclick: close }, 'Cancel'),
+    el('span', { class: 'sub' }, 'The code lasts 5 minutes.')));
+  input.focus();
+}
+
+let addOpen = false;
+function addByIP() {
+  if (addOpen) return $('#add-ip input').focus();
+  addOpen = true;
+  const box = $('#add-ip');
+  const input = el('input', { placeholder: '192.168.1.50', inputmode: 'decimal', size: 16,
+                              'aria-label': 'The Pi’s IP address' });
+  const go = el('button', { class: 'primary' }, 'Find it');
+  const close = () => { addOpen = false; box.replaceChildren(); };
+  const submit = async () => {
+    if (!input.value.trim()) return input.focus();
+    go.disabled = true;
+    try {
+      await api('/api/nearby/add', { ip: input.value.trim() });
+      close();
+      await refresh();
+      toast('Found it. Click Link next to it.');
+    } catch (e) {
+      toast(e.message, true);
+      input.select();
+    } finally {
+      go.disabled = false;
+    }
+  };
+  go.addEventListener('click', submit);
+  input.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); if (e.key === 'Escape') close(); });
+  box.replaceChildren(el('div', { class: 'card add-ip' },
+    el('p', {}, el('strong', {}, 'Add a Pi by its IP address. '),
+      'Use this if a Pi doesn’t show up by itself (some networks block the announcement). Its TV shows the address while it waits to be linked.'),
+    el('div', { class: 'actions' }, input, go, el('button', { onclick: close }, 'Cancel'))));
+  input.focus();
+}
+
+// ---------------------------------------------------------------- TVs tab
+
+function renderTVs() {
+  renderNearby();
+  const box = $('#tv-list');
+  const list = [...state.displays].sort((a, b) => a.label.localeCompare(b.label));
+  if (!list.length) {
+    tvCards.clear();
+    box.replaceChildren(el('div', { class: 'card empty' },
+      el('h2', {}, 'No TVs yet'),
+      el('p', {}, 'On each Pi, run ', el('code', {}, 'sudo bash setup.sh'),
+        '. It shows up above under Nearby Pis within a few seconds. Click Link, then type the code from its TV.')));
+    return;
+  }
+  let grid = $('.tv-grid', box);
+  if (!grid) { grid = el('div', { class: 'tv-grid' }); box.replaceChildren(grid); }
+  const names = new Set(list.map(d => d.name));
+  for (const [name, c] of tvCards) if (!names.has(name)) { c.root.remove(); tvCards.delete(name); }
+  list.forEach((d, i) => {
+    let c = tvCards.get(d.name);
+    if (!c) { c = makeTVCard(d.name); tvCards.set(d.name, c); }
+    if (grid.children[i] !== c.root) grid.insertBefore(c.root, grid.children[i] || null);
+    updateTVCard(c, d);
+  });
+}
+
+function makeTVCard(name) {
+  const c = { name, mode: null };
+  c.label = el('h2');
+  c.host = el('div', { class: 'sub' });
+  c.pill = el('span', { class: 'pill' });
+  c.img = el('img', { alt: '', hidden: true });
+  c.screenText = el('span');
+  c.line1 = el('div', { class: 'status' });
+  c.line2 = el('div', { class: 'sub' });
+  c.details = el('div', { class: 'details' });
+  c.problem = el('div', { class: 'problem' });
+  c.notice = el('div', { class: 'notice', role: 'status' });
+  c.resume = el('button', { onclick: () => override(c, null) }, 'Back to schedule');
+  c.restart = el('button', { class: 'link push-right', onclick: () => restartPi(c) }, 'Restart Pi');
+  c.summary = el('div', { class: 'summary' });
+  c.quick = el('div');  // "Turn on now" chooser, right under its button
+  c.panel = el('div');  // schedule editor
+  c.root = el('article', { class: 'card tv' },
+    el('div', { class: 'tv-head' }, el('div', {}, c.label, c.host), c.pill),
+    el('div', { class: 'screen' }, c.img, c.screenText),
+    c.line1, c.line2, c.details, c.problem, c.notice,
+    el('div', { class: 'actions' },
+      el('button', { class: 'primary', onclick: () => openOnNow(c) }, 'Turn on now'),
+      el('button', { onclick: () => override(c, 'off') }, 'Turn off now'),
+      c.resume),
+    c.quick,
+    c.summary,
+    el('div', { class: 'actions' },
+      el('button', { class: 'link', onclick: () => openEditor(c) }, 'Edit name and schedule'),
+      c.restart),
+    c.panel);
+  return c;
+}
+
+function updateTVCard(c, d) {
+  c.d = d;
+  const s = d.status || {};
+  c.label.textContent = d.label;
+  c.host.textContent = d.name + (d.ip ? ' · ' + d.ip : '') +
+    (s.version && s.version !== state.version ? ` · version ${s.version}, needs updating` : '');
+  const phase = d.restart && d.restart.phase;  // restarting, done or failed
+  const restarting = phase === 'restarting';
+  c.pill.textContent = restarting ? 'Restarting' : d.online ? 'Online' : 'Offline';
+  c.pill.className = 'pill ' + (restarting ? 'busy' : d.online ? 'good' : 'bad');
+  c.restart.disabled = !d.online || restarting || !d.linked;
+  c.restart.title = restarting ? 'Already restarting' : d.online ? '' : 'This Pi is offline, so it can’t get the message';
+  c.details.textContent = d.online ? infoParts(s.system || {}, false).join(' · ') : '';
+
+  const pic = d.online && s.picture && findPicture(s.picture);
+  if (pic) {
+    if (c.img.dataset.id !== s.picture) { c.img.src = `/thumb/${s.picture}.jpg`; c.img.dataset.id = s.picture; }
+    c.img.hidden = false;
+    c.screenText.textContent = '';
+  } else {
+    c.img.hidden = true;
+    c.img.dataset.id = '';
+    c.screenText.textContent = !d.linked ? 'Not linked' : restarting && !d.online ? 'Restarting…' : !d.online ? 'No contact with this Pi' :
+      s.wanted === 'off' ? 'Off' : s.mode === 'starting' ? 'Starting up…' : 'Nothing to show right now';
+  }
+
+  if (!d.linked) {
+    c.line1.textContent = 'No Pi linked to this TV';
+    c.line2.textContent = `Set up its Pi, then link it under Nearby Pis. A Pi named “${d.name}” takes over this TV and its schedule.`;
+  } else if (restarting && !d.online) {
+    c.line1.textContent = 'Restarting…';
+    c.line2.textContent = 'It should be back in about a minute.';
+  } else if (!d.online && d.connecting) {
+    c.line1.textContent = 'Linked. Connecting…';
+    c.line2.textContent = 'The Pi makes its first encrypted check-in within a few seconds.';
+  } else if (!d.online) {
+    c.line1.textContent = d.seen ? 'Last heard from ' + ago(d.seen) : 'Not heard from since the hub started';
+    c.line2.textContent = 'Check that the Pi has power and Wi-Fi. It keeps following its schedule on its own.';
+  } else {
+    const tv = { on: 'TV is on', standby: 'TV is in standby', 'to-on': 'TV is turning on',
+                 'to-standby': 'TV is turning off', checking: 'Checking the TV…',
+                 'not answering': 'TV isn’t answering over HDMI' }[s.tv] || 'Can’t check the TV over HDMI';
+    c.line1.textContent = tv + (pic ? ' · showing “' + pic.p.name + '”' : '');
+    const until = s.until ? ' until ' + fmtWhen(s.until) : '';
+    if (s.mode === 'manual') {
+      c.line2.textContent = (s.wanted === 'on' ? 'Turned on by hand' : 'Turned off by hand') +
+        (until || ' until you go back to the schedule');
+    } else if (s.mode === 'schedule') {
+      c.line2.textContent = s.wanted === 'on'
+        ? 'On by schedule' + until + (s.sets && s.sets.length ? ' · ' + s.sets.map(setName).filter(Boolean).join(', ') : '')
+        : (s.until ? 'Off by schedule' + until : 'No schedule yet, so it stays off');
+    } else {
+      c.line2.textContent = 'Starting up…';
+    }
+  }
+
+  const problems = [];
+  if (d.online && s.problem) problems.push(s.problem.charAt(0).toUpperCase() + s.problem.slice(1) + '.');
+  if (d.online && Math.abs(s.skew || 0) > 120) {
+    const mins = Math.round(Math.abs(s.skew) / 60), hours = Math.round(mins / 60);
+    problems.push(hours >= 1 && Math.abs(mins - hours * 60) <= 2
+      ? `This Pi's time zone seems to differ from the hub's by ${hours} hour${hours > 1 ? 's' : ''}, so schedules and “Turn on now” can run at the wrong time. Set the Pi and the hub to the church’s time zone (sudo timedatectl set-timezone Area/City on each).`
+      : `This Pi's clock is ${mins} minutes off from the hub's, so its schedule will run at the wrong time. Check its time zone and internet connection.`);
+  }
+  if (phase === 'failed')
+    problems.push(d.online && /^couldn.t restart/.test(s.problem || '')
+      ? 'Unplug the Pi’s power for a few seconds and plug it back in instead.'
+      : 'It hasn’t come back since the restart. Unplug its power for a few seconds and plug it back in.');
+  c.problem.textContent = problems.join(' ');
+  c.notice.textContent = restarting ? 'Restarting… the TV may go black for about a minute.' :
+    phase === 'done' ? 'Restarted ' + ago(d.restart.at) + ' and back up.' : '';
+  c.notice.className = 'notice' + (phase === 'done' ? ' good' : '');
+  c.resume.hidden = !d.override;
+
+  c.summary.replaceChildren(d.schedule.length
+    ? el('div', {}, el('strong', {}, 'Schedule'), el('ul', {}, d.schedule.map(b => el('li', {},
+        fmtBlock(b), el('span', { class: 'sub' }, ' · ' + (b.sets.map(setName).filter(Boolean).join(', ') || 'no pictures'))))))
+    : el('div', { class: 'sub' }, 'No schedule yet. The TV stays off unless you turn it on.'));
+}
+
+function closePanel(c) { c.mode = null; c.quick.replaceChildren(); c.panel.replaceChildren(); }
+
+function restartPi(c) {
+  if (!confirm(`Restart the Pi for “${c.d.label}”? Its TV may show a black screen for about a minute while it starts up again.`)) return;
+  attempt(() => api(`/api/displays/${encodeURIComponent(c.name)}/restart`, {}), 'Restart sent. It takes about a minute.');
+}
+
+function override(c, power, sets) {
+  attempt(async () => {
+    await api(`/api/displays/${encodeURIComponent(c.name)}/override`, { power, sets });
+    closePanel(c);
+  }, power === null ? `${c.d.label} is back on its schedule.` : `Sent. ${c.d.label} will follow within a few seconds.`);
+}
+
+function openOnNow(c) {
+  if (c.mode === 'on') return closePanel(c);
+  closePanel(c);
+  c.mode = 'on';
+  const chosen = new Set(c.d.schedule.flatMap(b => b.sets));
+  if (!chosen.size && state.sets.length === 1) chosen.add(state.sets[0].id);
+  const boxes = state.sets.map(s => el('input', { type: 'checkbox', value: s.id, checked: chosen.has(s.id) }));
+  c.quick.replaceChildren(el('div', { class: 'panel' },
+    el('strong', {}, 'Which pictures should it show?'),
+    state.sets.length
+      ? el('div', { class: 'checks' }, state.sets.map((s, i) => el('label', { class: 'check' }, boxes[i], s.name)))
+      : el('p', { class: 'sub' }, 'There are no picture sets yet, so the screen will be black. Add some on the Pictures tab.'),
+    el('div', { class: 'sub' }, 'It stays on until the next change in its schedule.'),
+    el('div', { class: 'actions' },
+      el('button', { class: 'primary', onclick: () => override(c, 'on', boxes.filter(b => b.checked).map(b => b.value)) }, 'Turn on'),
+      el('button', { onclick: () => closePanel(c) }, 'Cancel'))));
+}
+
+function openEditor(c) {
+  if (c.mode === 'edit') return closePanel(c);
+  closePanel(c);
+  c.mode = 'edit';
+  const d = c.d;
+  const blocks = d.schedule.map(b => ({ ...b, days: [...b.days], sets: [...b.sets] }));
+  const label = el('input', { value: d.label, maxlength: 120 });
+  const list = el('div');
+  const draw = () => list.replaceChildren(...(blocks.length
+    ? blocks.map((b, i) => blockEditor(b, () => { blocks.splice(i, 1); draw(); }))
+    : [el('p', { class: 'sub' }, 'No times yet. The TV stays off unless you turn it on by hand.')]));
+  draw();
+  const save = () => {
+    if (blocks.some(b => !b.days.length || !b.start || !b.end))
+      return toast('Every time needs at least one day, a start and an end.', true);
+    attempt(async () => {
+      await api(`/api/displays/${encodeURIComponent(c.name)}`, { label: label.value, schedule: blocks });
+      closePanel(c);
+    }, 'Saved. The TV picks it up within a few seconds.');
+  };
+  const forget = () => {
+    const msg = d.linked
+      ? `Remove “${d.label}” and its schedule? Its Pi gets unlinked: the next time it checks in it forgets this hub, turns its TV off, and waits to be linked again.`
+      : `Remove “${d.label}” and its schedule?`;
+    if (!confirm(msg)) return;
+    attempt(() => api(`/api/displays/${encodeURIComponent(c.name)}/forget`, {}), d.linked ? 'Removed, and its Pi unlinked.' : 'Removed.');
+  };
+  c.panel.replaceChildren(el('div', { class: 'panel' },
+    el('label', { class: 'field' }, 'Name', label),
+    el('h3', {}, 'When is this TV on, and what does it show?'),
+    list,
+    el('button', { onclick: () => {
+      blocks.push({ days: [6], start: '08:00', end: '13:00', sets: state.sets.length ? [state.sets[0].id] : [] });
+      draw();
+    } }, '+ Add a time'),
+    el('p', { class: 'sub' }, 'Outside these times the TV goes to standby. Saving also cancels any “Turn on/off now”.'),
+    el('div', { class: 'actions' },
+      el('button', { class: 'primary', onclick: save }, 'Save'),
+      el('button', { onclick: () => closePanel(c) }, 'Cancel'),
+      el('span', { class: 'spacer' }),
+      el('button', { class: 'link danger', onclick: forget }, 'Remove this TV'))));
+}
+
+function blockEditor(b, onRemove) {
+  const days = DAYS.map((name, i) => {
+    const btn = el('button', { type: 'button', class: 'day' + (b.days.includes(i) ? ' on' : ''), onclick: () => {
+      b.days = b.days.includes(i) ? b.days.filter(x => x !== i) : [...b.days, i].sort((x, y) => x - y);
+      btn.classList.toggle('on', b.days.includes(i));
+    } }, name);
+    return btn;
+  });
+  const sets = state.sets.map(s => el('label', { class: 'check' },
+    el('input', { type: 'checkbox', checked: b.sets.includes(s.id), onchange: e => {
+      b.sets = e.target.checked ? [...b.sets, s.id] : b.sets.filter(x => x !== s.id);
+    } }), s.name));
+  return el('div', { class: 'block' },
+    el('div', { class: 'days' }, days),
+    el('div', { class: 'times' },
+      el('input', { type: 'time', value: b.start, oninput: e => { b.start = e.target.value; } }),
+      el('span', {}, 'to'),
+      el('input', { type: 'time', value: b.end, oninput: e => { b.end = e.target.value; } }),
+      el('span', { class: 'spacer' }),
+      el('button', { class: 'link danger', onclick: onRemove }, 'Remove')),
+    el('div', { class: 'checks' }, el('span', { class: 'sub' }, 'Show:'),
+      sets.length ? sets : el('span', { class: 'sub' }, 'no picture sets yet (make some on the Pictures tab)')));
+}
+
+// ---------------------------------------------------------------- Pictures tab
+
+function renderSets(force) {
+  const shown = JSON.stringify(state.sets);
+  if (tab !== 'sets' || dragging || (!force && shown === setsShown)) return;
+  setsShown = shown;
+  const scroll = window.scrollY;
+  $('#sets').replaceChildren(
+    el('div', { class: 'toolbar' },
+      el('p', { class: 'sub' }, 'Put pictures into sets, then choose which sets each TV shows on the TVs tab.'),
+      el('button', { class: 'primary', onclick: newSet }, '+ New picture set')),
+    ...(state.sets.length ? state.sets.map(setCard) : [el('div', { class: 'card empty' },
+      el('h2', {}, 'No pictures yet'),
+      el('p', {}, 'Make a picture set, like “Sunday announcements” or “Youth night”, then drop pictures into it.'))]));
+  window.scrollTo(0, scroll);
+}
+
+function usedBy(sid) {
+  const out = [];
+  for (const d of state.displays) {
+    const times = d.schedule.filter(b => b.sets.includes(sid)).map(fmtBlock);
+    if (times.length) out.push(`${d.label} (${times.join('; ')})`);
+  }
+  return out;
+}
+
+function setCard(s) {
+  const dates = batchDates[s.id] || (batchDates[s.id] = { start: '', end: '' });
+  const used = usedBy(s.id);
+  const files = el('input', { type: 'file', accept: 'image/*', multiple: true, hidden: true,
+    onchange: e => { enqueue(s.id, [...e.target.files]); e.target.value = ''; } });
+  const seconds = _unique([5, 8, 10, 15, 20, 30, 45, 60, 120, s.seconds]).sort((a, b) => a - b);
+  const card = el('article', { class: 'card set' },
+    el('div', { class: 'set-head' },
+      el('h2', {}, s.name),
+      el('span', { class: 'sub' }, `${s.pictures.length} picture${s.pictures.length === 1 ? '' : 's'}`),
+      el('span', { class: 'spacer' }),
+      el('label', { class: 'sub' }, 'Each shows for ',
+        el('select', { onchange: e => attempt(() => api(`/api/sets/${s.id}`, { seconds: +e.target.value })) },
+          seconds.map(n => el('option', { value: n, selected: n === s.seconds }, n < 60 ? `${n} seconds` : `${n / 60} min`)))),
+      el('button', { class: 'link', onclick: () => renameSet(s) }, 'Rename'),
+      el('button', { class: 'link danger', onclick: () => deleteSet(s) }, 'Delete')),
+    el('div', { class: 'sub used' }, used.length ? 'Shown on ' + used.join(', ')
+      : 'Not on any TV yet. Add it to a TV’s schedule on the TVs tab.'),
+    el('div', { class: 'drop' },
+      el('div', {}, el('strong', {}, 'Drop pictures here'), ' or ', el('label', { class: 'button' }, 'Choose pictures', files)),
+      el('details', { open: !!(dates.start || dates.end) },
+        el('summary', {}, 'Only show the next pictures between certain dates (for events)'),
+        el('div', { class: 'times' },
+          'From', el('input', { type: 'date', value: dates.start, oninput: e => { dates.start = e.target.value; } }),
+          'until', el('input', { type: 'date', value: dates.end, oninput: e => { dates.end = e.target.value; } })))),
+    s.pictures.length
+      ? el('div', { class: 'pics' }, s.pictures.map(p => picTile(s, p)))
+      : el('p', { class: 'sub' }, 'No pictures in this set yet.'));
+  card.addEventListener('dragover', e => {
+    if (!dragging && e.dataTransfer.types.includes('Files')) { e.preventDefault(); card.classList.add('dragover'); }
+  });
+  card.addEventListener('dragleave', e => { if (!card.contains(e.relatedTarget)) card.classList.remove('dragover'); });
+  card.addEventListener('drop', e => {
+    card.classList.remove('dragover');
+    if (dragging || !e.dataTransfer.files.length) return;
+    e.preventDefault();
+    enqueue(s.id, [...e.dataTransfer.files]);
+  });
+  return card;
+}
+
+function picTile(s, p) {
+  const ds = dateState(p);
+  const fig = el('figure', { class: 'pic' + (ds.ended ? ' ended' : ''), draggable: 'true', title: p.name,
+                             onclick: () => openPicture(s.id, p.id) },
+    el('img', { src: `/thumb/${p.id}.jpg`, alt: '', loading: 'lazy', draggable: 'false' }),
+    el('figcaption', {}, el('span', { class: 'pname' }, p.name),
+      ds.label && el('span', { class: 'badge' + (ds.ended ? ' ended' : ds.future ? ' future' : '') }, ds.label)));
+  fig.addEventListener('dragstart', e => {
+    dragging = { sid: s.id, pid: p.id };
+    e.dataTransfer.setData('text/plain', p.id);
+    e.dataTransfer.effectAllowed = 'move';
+    fig.classList.add('dragging');
+  });
+  fig.addEventListener('dragend', () => { dragging = null; fig.classList.remove('dragging'); renderSets(true); });
+  fig.addEventListener('dragover', e => {
+    if (dragging && dragging.sid === s.id && dragging.pid !== p.id) { e.preventDefault(); fig.classList.add('drop-here'); }
+  });
+  fig.addEventListener('dragleave', () => fig.classList.remove('drop-here'));
+  fig.addEventListener('drop', e => {
+    fig.classList.remove('drop-here');
+    if (!dragging || dragging.sid !== s.id) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const ids = s.pictures.map(x => x.id);
+    const from = ids.indexOf(dragging.pid), to = ids.indexOf(p.id);
+    ids.splice(from, 1);
+    ids.splice(to, 0, dragging.pid);
+    attempt(() => api(`/api/sets/${s.id}`, { order: ids }));
+  });
+  return fig;
+}
+
+function newSet() {
+  const name = prompt('Name for the new picture set (for example “Sunday announcements”):');
+  if (name && name.trim()) attempt(() => api('/api/sets', { name }), 'Picture set made. Drop pictures into it.');
+}
+function renameSet(s) {
+  const name = prompt('New name for this picture set:', s.name);
+  if (name && name.trim() && name !== s.name) attempt(() => api(`/api/sets/${s.id}`, { name }));
+}
+function deleteSet(s) {
+  const n = s.pictures.length;
+  if (!confirm(`Delete “${s.name}”${n ? ` and its ${n} picture${n === 1 ? '' : 's'}` : ''}? TVs stop showing ${n === 1 ? 'it' : 'them'} right away. This can’t be undone.`)) return;
+  attempt(() => api(`/api/sets/${s.id}/delete`, {}), 'Deleted.');
+}
+
+function openPicture(sid, pid) {
+  const s = state.sets.find(x => x.id === sid);
+  const p = s && s.pictures.find(x => x.id === pid);
+  if (!p) return;
+  const dlg = $('#pic-dialog');
+  const idx = s.pictures.indexOf(p);
+  const name = el('input', { value: p.name, maxlength: 120 });
+  const start = el('input', { type: 'date', value: p.start || '' });
+  const end = el('input', { type: 'date', value: p.end || '' });
+  const move = el('select', {}, state.sets.map(x => el('option', { value: x.id, selected: x.id === sid }, x.name)));
+  const shift = by => {
+    const ids = s.pictures.map(x => x.id);
+    ids.splice(idx, 1);
+    ids.splice(idx + by, 0, pid);
+    dlg.close();
+    attempt(() => api(`/api/sets/${sid}`, { order: ids }));
+  };
+  const save = () => {
+    if (start.value && end.value && start.value > end.value) return toast('The “from” date is after the “until” date.', true);
+    dlg.close();
+    attempt(() => api(`/api/pictures/${pid}`, { name: name.value, start: start.value, end: end.value, set: move.value }), 'Saved.');
+  };
+  const remove = () => {
+    if (!confirm(`Delete “${p.name}”? This can’t be undone.`)) return;
+    dlg.close();
+    attempt(() => api(`/api/pictures/${pid}/delete`, {}), 'Deleted.');
+  };
+  dlg.replaceChildren(
+    el('img', { class: 'big', src: `/picture/${pid}.jpg`, alt: '' }),
+    el('div', { class: 'dlg-body' },
+      el('label', { class: 'field' }, 'Name', name),
+      el('div', { class: 'two' },
+        el('label', { class: 'field' }, 'Show from', start),
+        el('label', { class: 'field' }, 'Show until', end)),
+      el('p', { class: 'sub' }, 'Leave the dates empty to show it all the time. After the “until” date it stops showing by itself.'),
+      el('label', { class: 'field' }, 'Picture set', move),
+      el('div', { class: 'actions' },
+        el('button', { disabled: idx === 0, onclick: () => shift(-1) }, '← Earlier'),
+        el('button', { disabled: idx === s.pictures.length - 1, onclick: () => shift(1) }, 'Later →'),
+        el('span', { class: 'spacer' }),
+        el('button', { class: 'danger', onclick: remove }, 'Delete')),
+      el('div', { class: 'actions end' },
+        el('button', { onclick: () => dlg.close() }, 'Cancel'),
+        el('button', { class: 'primary', onclick: save }, 'Save'))));
+  dlg.showModal();
+}
+
+function _unique(items) { return [...new Set(items)]; }
+
+// ---------------------------------------------------------------- uploads
+// Pictures get fitted to 1920x1080 in the browser before they're sent, so uploads are
+// small and the Pis never have to shrink big phone photos themselves.
+
+const queue = [];
+let uploading = false;
+
+function uploadPanel() {
+  let box = $('#uploads');
+  if (!box) {
+    box = el('div', { id: 'uploads' },
+      el('div', { class: 'actions', style: 'margin:0' }, el('strong', {}, 'Uploads'), el('span', { class: 'spacer' }),
+        el('button', { class: 'link', onclick: () => { if (!uploading) box.remove(); } }, 'Close')),
+      el('ul'));
+    document.body.append(box);
+  }
+  return $('ul', box);
+}
+
+function enqueue(sid, files) {
+  const pictures = files.filter(f => !f.type || f.type.startsWith('image/') || /\.(heic|heif)$/i.test(f.name));
+  if (!pictures.length) return toast('Those aren’t pictures.', true);
+  const dates = batchDates[sid] || {};
+  const list = uploadPanel();
+  for (const file of pictures) {
+    const job = { file, sid, start: dates.start || '', end: dates.end || '' };
+    job.text = el('span', { class: 'sub' }, 'Waiting');
+    job.bar = el('progress', { max: 1, value: 0 });
+    job.li = el('li', {}, el('span', { class: 'up-name' }, file.name), job.text, job.bar);
+    list.append(job.li);
+    queue.push(job);
+  }
+  pump();
+}
+
+async function pump() {
+  if (uploading) return;
+  uploading = true;
+  while (queue.length) {
+    const job = queue.shift();
+    try {
+      job.text.textContent = 'Getting it ready…';
+      const { full, thumb } = await prepare(job.file);
+      job.text.textContent = 'Uploading…';
+      await send(job, full, thumb);
+      job.text.textContent = 'Done';
+      job.li.className = 'done';
+      refresh();
+    } catch (e) {
+      job.text.textContent = e.message;
+      job.li.className = 'failed';
+    }
+  }
+  uploading = false;
+  const box = $('#uploads');
+  if (box && !$('li.failed', box)) setTimeout(() => { if (!uploading) box.remove(); }, 4000);
+}
+
+async function prepare(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    try { await img.decode(); }
+    catch {
+      throw new Error(/\.(heic|heif)$/i.test(file.name)
+        ? 'This browser can’t open HEIC photos. Upload it from an iPhone, or save it as JPEG first.'
+        : 'This browser can’t open that picture.');
+    }
+    return { full: await fitted(img, 1920, 1080, 0.88), thumb: await fitted(img, 400, 225, 0.8) };
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function fitted(img, W, H, quality) {
+  const canvas = el('canvas', { width: W, height: H });
+  const g = canvas.getContext('2d');
+  g.fillStyle = '#000';
+  g.fillRect(0, 0, W, H);
+  const scale = Math.min(W / img.naturalWidth, H / img.naturalHeight);
+  const w = Math.round(img.naturalWidth * scale), h = Math.round(img.naturalHeight * scale);
+  g.imageSmoothingEnabled = true;
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(img, Math.floor((W - w) / 2), Math.floor((H - h) / 2), w, h);
+  return new Promise((resolve, reject) =>
+    canvas.toBlob(b => b ? resolve(b) : reject(new Error('Couldn’t make a JPEG.')), 'image/jpeg', quality));
+}
+
+function send(job, full, thumb) {
+  return new Promise((resolve, reject) => {
+    const form = new FormData();
+    form.append('name', job.file.name.replace(/\.[^.]+$/, ''));
+    form.append('start', job.start);
+    form.append('end', job.end);
+    form.append('thumb', thumb, 'thumb.jpg');
+    form.append('image', full, 'image.jpg');
+    const x = new XMLHttpRequest();
+    x.open('POST', `/api/sets/${job.sid}/pictures`);
+    x.setRequestHeader('X-TV', '1');
+    x.upload.onprogress = e => { if (e.lengthComputable) job.bar.value = e.loaded / e.total; };
+    x.onload = () => {
+      if (x.status === 200) return resolve();
+      let message;
+      try { message = JSON.parse(x.responseText).error; } catch {}
+      reject(new Error(message || `Upload failed (${x.status}).`));
+    };
+    x.onerror = () => reject(new Error('Couldn’t reach the hub.'));
+    x.send(form);
+  });
+}
+
+// ---------------------------------------------------------------- start
+
+async function refresh() {
+  try { state = await api('/api/state'); }
+  catch (e) { return; }
+  renderTVs();
+  renderSets(false);
+  $('#foot').textContent = `tvctl ${state.version} · hub “${state.hub ? state.hub.name : ''}” · ` +
+    `${state.displays.filter(d => d.online).length} of ${state.displays.length} TVs online · Pi connections end-to-end encrypted`;
+}
+
+function showTab(t) {
+  tab = t;
+  history.replaceState(null, '', t === 'sets' ? '#pictures' : '#tvs');
+  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === t));
+  $('#tvs').hidden = t !== 'tvs';
+  $('#sets').hidden = t !== 'sets';
+  renderSets(true);
+}
+
+document.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () => showTab(b.dataset.tab)));
+// A picture dropped outside a set shouldn't make the browser open it instead.
+window.addEventListener('dragover', e => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); });
+window.addEventListener('drop', e => { if (e.dataTransfer.files.length) e.preventDefault(); });
+showTab(tab);
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 5000);
+</script>
+</body>
+</html>
