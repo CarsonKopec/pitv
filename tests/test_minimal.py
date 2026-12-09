@@ -51,6 +51,33 @@ check("tvctl check over the encrypted link", pi.check() == 0)
 pi.channel_born -= tvctl.ROTATE_SECONDS + 1
 pi.sync()
 check("new session keys", pi.hub_error == "")
+
+# The address the hub linked from may not reach it (two networks, a router between), or the hub moved.
+check("the hub sends its addresses when linking", isinstance(pi.link.get("urls"), list), pi.link)
+call("/api/state", headers={"Host": "lobby-hub.test:8080"})
+call("/api/state", headers={"Host": "localhost:18796"})  # no use to a Pi: ignored
+pi.sync()
+check("the Pi learns the address people open the dashboard at",
+      pi.link["urls"][:1] == ["http://lobby-hub.test:18796"], pi.link.get("urls"))
+real, dead = pi.link["url"], "http://127.0.0.1:1"
+pi.link["url"] = dead
+pi.link["urls"] = [dead, "http://127.0.0.1:18799", real]  # nothing there; the Pi's own link server; the hub
+pi.sync()
+check("when the hub stops answering, the Pi finds it at another of its addresses",
+      pi.hub_error == "" and pi.link["url"] == real, (pi.hub_error, pi.link["url"]))
+check("and remembers that address", tvctl._read_json(pi.link_path, {}).get("url") == real)
+pi.link["url"] = dead
+check("set-hub: refused where no hub answers", pi.set_hub("127.0.0.1:1") == 1)
+check("set-hub: refused for something that isn't a hub", pi.set_hub("127.0.0.1:18799") == 1)
+check("set-hub: refused for an address that isn't one", pi.set_hub("ftp://127.0.0.1") == 1)
+saved, other = dict(pi.link), tvctl.Identity(os.path.join(TMP, "other-hub.key"))
+pi.link.update(hub=other.id, pub=tvctl._b64(other.pub))
+check("set-hub: refused for a hub other than this Pi's", pi.set_hub("127.0.0.1:18796") == 1)
+pi.link.clear(); pi.link.update(saved)
+check("set-hub: moves to the hub's address after checking it",
+      pi.set_hub("127.0.0.1:18796") == 0 and tvctl._read_json(pi.link_path, {}).get("url") == real)
+pi.sync()
+check("and the Pi checks in there", pi.hub_error == "", pi.hub_error)
 if os.name == "posix":
     for path in (os.path.join(TMP, "hub", "identity.key"), os.path.join(TMP, "pi", "identity.key")):
         mode = stat.S_IMODE(os.stat(path).st_mode)

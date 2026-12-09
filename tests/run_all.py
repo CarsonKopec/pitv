@@ -9,7 +9,7 @@ Needs Python 3.8+ and the cryptography package; the suites that draw on the scre
 and are skipped without it (a hub doesn't need Pillow). The suites use TCP/UDP ports 18766-18834
 and 47812 on 127.0.0.1, so run one copy at a time.
 """
-import os, shutil, subprocess, sys, tempfile, time
+import os, shutil, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SUITES = [  # name, needs Pillow, what it covers
@@ -55,11 +55,17 @@ def main(args):
         proc = subprocess.Popen([sys.executable, "-u", os.path.join(HERE, f"test_{name}.py"), folder], env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
         lines = []
+        # A suite stuck on the network shouldn't hang the run: stop it after 5 minutes.
+        timer = threading.Timer(300, proc.kill)
+        timer.start()
         for line in proc.stdout:
             lines.append(line)
             if verbose:
                 print("      " + line, end="")
         proc.wait()
+        timer.cancel()
+        if proc.returncode and time.time() - start >= 299:
+            lines.append("FAIL stopped after 5 minutes\n")
         passes = sum(line.startswith("PASS ") for line in lines)
         ok = proc.returncode == 0 and any(line.strip() == "ALL PASSED" for line in lines)
         print(f"{'ok  ' if ok else 'FAIL'}  {name:12} {passes:3} checks, {time.time() - start:4.0f} s   {what}")

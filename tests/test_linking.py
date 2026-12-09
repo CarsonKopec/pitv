@@ -246,7 +246,8 @@ check("the hub keeps at most a couple of sessions per Pi",
       sum(1 for v in hub.sessions.values() if v["pi"] == A.identity.id) <= 3)
 
 # ---------------------------------------------------------------- the hub moves
-A.link["url"], A.channel = "http://127.0.0.1:1", None
+# None of the other addresses the hub gave work either (test_minimal.py covers trying them).
+A.link["url"], A.link["urls"], A.channel = "http://127.0.0.1:1", [], None
 A.sync()
 check("hub unreachable: clear error", "can't reach" in (A.hub_error or ""), A.hub_error)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

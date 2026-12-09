@@ -198,7 +198,8 @@ new hub with `systemctl stop tvctl-hub`, copy everything from the old hub's data
 container, and run `bash setup-hub.sh` again (press Enter to keep the password). Stop the
 old hub. If the old hub was already on version 3, its `identity.key` came along, and the
 linked Pis follow the hub to its new address by themselves, as long as it's on the same
-network.
+network. If it isn't (a different subnet or VLAN), run `sudo tvctl set-hub NEW-ADDRESS` on
+each Pi, for example `sudo tvctl set-hub 192.168.0.56`.
 
 ## Using the dashboard
 
@@ -273,8 +274,9 @@ dashboard). Keep the dashboard on your own network (see *Good to know*).
 - **Logs:** `journalctl -u tvctl -f` on any Pi; `journalctl -u tvctl-hub -f` on a Linux hub;
   `hub.log` in the data folder on a Windows hub.
 - **On a Pi, over SSH:** `sudo tvctl check` (is it linked, and can it reach the hub),
-  `sudo tvctl on`, `sudo tvctl off`, `sudo tvctl status`, and `sudo tvctl unlink`
-  (forgets the hub, so it can be linked again, for example to a new hub).
+  `sudo tvctl on`, `sudo tvctl off`, `sudo tvctl status`, `sudo tvctl set-hub ADDRESS`
+  (the hub moved: use it at this address), and `sudo tvctl unlink` (forgets the hub, so it
+  can be linked again, for example to a new hub).
 
 ## Troubleshooting
 
@@ -310,6 +312,22 @@ If the address looks fine, turn on the TV's separate "turn TV on with device" se
 (LG *Auto Power Sync*, Sony *TV Auto Power On*). CEC names by brand: Samsung *Anynet+*,
 LG *SimpLink*, Sony *Bravia Sync*, Philips *EasyLink*, Panasonic *VIERA Link*,
 Sharp *Aquos Link*, Toshiba *CE-Link*, TCL *T-Link*, Hisense and Vizio *CEC*.
+
+**The Pi says it "can't reach the hub at" an address that isn't the hub's.** The hub moved
+to another address, or the address the Pi linked from doesn't reach the hub from the Pi's
+side (a hub with two networks, or a router in between). From version 3.1, the hub tells
+each Pi all its addresses, including the one you open the dashboard at, and the Pi tries
+the others when one stops answering. On the same network, the hub's beacon also brings Pis
+to a new address. Otherwise, tell the Pi where the hub is, using the address you open the
+dashboard at:
+
+```bash
+sudo tvctl set-hub 192.168.0.56
+```
+
+It checks the hub's key first, so it only switches to the hub this Pi is linked to. If it
+says something else answered there, the hub was reinstalled without its old data folder:
+run `sudo tvctl unlink` and link the Pi again.
 
 **A TV shows "Offline" on the dashboard.** The Pi has no power, no network, or can't reach
 the hub. On that Pi, run `sudo tvctl check`. On a Windows hub, check that the computer is

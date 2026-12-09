@@ -20,10 +20,10 @@ def check(label, cond, extra=""):
     print(("PASS " if cond else "FAIL ") + label + (f"  [{extra}]" if extra and not cond else ""))
     if not cond: fails.append(label)
 
-def get(url, data=None, opener=urllib.request.build_opener(), headers=None):
+def get(url, data=None, opener=urllib.request.build_opener(), headers=None, timeout=30):
     req = urllib.request.Request(url, data=data, headers=headers or {})
     try:
-        with opener.open(req, timeout=30) as r:
+        with opener.open(req, timeout=timeout) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as e:
         return e.code, e.read()
@@ -34,11 +34,19 @@ hub = subprocess.Popen([sys.executable, os.path.join(SRC, "tvctl.py"), "hub", st
                        env=hub_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 try:
     status = None
-    for _ in range(60):  # wait for it to come up, like the setup scripts do
+    deadline = time.time() + 30
+    while time.time() < deadline and hub.poll() is None:  # wait for it to come up, like the setup scripts do
         try:
-            status, _ = get(B + "/favicon.ico"); break
+            status, _ = get(B + "/favicon.ico", timeout=3); break
         except OSError:
             time.sleep(0.3)
+    if status is None:
+        try:
+            print(open(os.path.join(data_dir, "hub.log"), encoding="utf-8").read()[-2000:])
+        except OSError:
+            pass
+        check("the hub starts", False, "exited" if hub.poll() is not None else "no answer in 30 s")
+        raise SystemExit(1)
     check("favicon answers 204 (what the setup scripts wait for)", status == 204, status)
 
     jar = http.cookiejar.CookieJar()

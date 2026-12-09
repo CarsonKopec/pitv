@@ -17,6 +17,7 @@ usage:
   tvctl player                     follow the hub (what each Pi's tvctl service runs)
   sudo tvctl check                 is this Pi linked, and can it reach its hub?
   sudo tvctl unlink                forget the hub, so the Pi can be linked again
+  sudo tvctl set-hub ADDRESS       the hub moved: reach it at ADDRESS (checked to be the same hub)
   sudo tvctl on | off | status     control this Pi's TV by hand
   sudo tvctl show PICTURE | blank  draw on this Pi's screen by hand
 
@@ -55,7 +56,7 @@ from datetime import datetime, timedelta
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.0"
+VERSION = "3.1"
 HERE = os.path.dirname(os.path.realpath(__file__))
 
 CEC_CMD = shlex.split(os.environ.get("TV_CEC_CMD", "cec-ctl"))
@@ -647,6 +648,42 @@ def _local_ip():
         s.close()
 
 
+def _own_ips():
+    """This computer's IPv4 addresses, the one it reaches the network with first."""
+    ips = [_local_ip()]
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show", "scope", "global"],
+                             capture_output=True, text=True, timeout=5).stdout
+        for name, ip in re.findall(r"^\d+:\s+(\S+)\s+inet (\d+\.\d+\.\d+\.\d+)/", out, re.M):
+            # Not the bridges Docker, VMs and containers make inside this computer: no Pi reaches those.
+            if not name.startswith(("lo", "docker", "br-", "veth", "virbr", "lxcbr", "lxdbr", "cni", "podman")):
+                ips.append(ip)
+    except (OSError, subprocess.SubprocessError):  # no `ip` command: Windows
+        try:
+            ips += [a[4][0] for a in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)]
+        except OSError:
+            pass
+    return [ip for ip in _unique(ips) if ip and not ip.startswith(("127.", "169.254.", "0."))]
+
+
+def _url(host, port):
+    return f"http://[{host}]:{int(port)}" if ":" in host else f"http://{host}:{int(port)}"
+
+
+def _hub_urls(urls):
+    """The addresses a hub gave for itself, if they look like ones it makes."""
+    if not isinstance(urls, list):
+        return []
+    ok = re.compile(r"http://([A-Za-z0-9.\-]+|\[[0-9A-Fa-f:.]+\]):\d{1,5}")
+    return _unique(u for u in urls if isinstance(u, str) and ok.fullmatch(u))[:6]
+
+
+def _restart_player_service():
+    """After the command line changed the link, the running player picks it up."""
+    if shutil.which("systemctl") and os.path.exists("/etc/systemd/system/tvctl.service"):
+        subprocess.run(["systemctl", "restart", "tvctl.service"], check=False)
+
+
 def system_info():
     """What the dashboard shows about a Pi."""
     def read(path):
@@ -742,6 +779,7 @@ class Player:
         os.makedirs(self.images, exist_ok=True)
         self.identity = Identity(os.path.join(self.cache, "identity.key"))
         self.link_path = os.path.join(self.cache, "link.json")
+        self.next_hunt = 0.0  # when to look for the hub at its other addresses again
         try:
             self.link = _read_json(self.link_path, None)
         except ValueError:
@@ -838,8 +876,10 @@ class Player:
         if key_id(hub_pub) != hub["hub"] or not _signed_by(
                 hub_pub, _unb64(hub["sig"], 64), keys["hub sign"] + hub["hub"].encode() + hub_pub):
             raise Problem(400, "the hub's identity didn't check out")
-        host = f"[{hub_ip}]" if ":" in hub_ip else hub_ip
-        link = {"hub": hub["hub"], "pub": _b64(hub_pub), "url": f"http://{host}:{int(hub['port'])}",
+        # Where the hub's request came from, then where the hub says it is: with two networks or a
+        # router in between, the first isn't always an address this Pi can reach it at.
+        link = {"hub": hub["hub"], "pub": _b64(hub_pub), "url": _url(hub_ip, hub["port"]),
+                "urls": _hub_urls(hub.get("urls")),
                 "name": " ".join(str(hub.get("name") or "the hub").split())[:60],
                 "linked": _now_iso(), "confirmed": False}
         _write_json(self.link_path, link)
@@ -934,21 +974,22 @@ class Player:
 
     # --- talking to the hub
 
-    def _post(self, path, body):
-        req = urllib.request.Request(self.link["url"] + path, data=json.dumps(body).encode(),
+    def _post(self, path, body, url=None, timeout=15):
+        req = urllib.request.Request((url or self.link["url"]) + path, data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=15) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.load(r)
         except urllib.error.HTTPError as e:
             _raise_not_linked(e)
             raise
 
-    def _handshake(self):
+    def _handshake(self, url=None, timeout=15):
         link = self.link
+        url = url or link["url"]
         mine = X25519PrivateKey.generate()
         pi_e = _raw(mine.public_key())
-        r = self._post("/api/player/hello", {"id": self.identity.id, "e": _b64(pi_e)})
+        r = self._post("/api/player/hello", {"id": self.identity.id, "e": _b64(pi_e)}, url, timeout)
         try:
             hub_e = _unb64(r["e"], 32)
             keys = _session_keys(mine.exchange(X25519PublicKey.from_public_bytes(hub_e)), pi_e, hub_e)
@@ -959,11 +1000,11 @@ class Player:
         except (InvalidTag, ValueError, KeyError, TypeError):
             ok = False
         if not ok:
-            raise LinkError(f"something at {link['url']} answered, but it couldn't prove it's the hub "
+            raise LinkError(f"something at {url} answered, but it couldn't prove it's the hub "
                             "this Pi is linked to")
         sig = self.identity.sign(b"lobbytv pi v1" + pi_e + hub_e + link["hub"].encode())
         box = ChaCha20Poly1305(keys[0]).encrypt(_nonce(2), json.dumps({"sig": _b64(sig)}).encode(), None)
-        self._post("/api/player/verify", {"sid": r["sid"], "box": _b64(box)})
+        self._post("/api/player/verify", {"sid": r["sid"], "box": _b64(box)}, url, timeout)
         self.channel, self.channel_born = Channel(keys, r["sid"], pi_side=True), time.monotonic()
         if not link.get("confirmed"):
             link["confirmed"] = True
@@ -971,6 +1012,37 @@ class Player:
 
     def _call(self, op, retry=True):
         """Send one sealed request to the hub; return its (opened) answer."""
+        try:
+            return self._call_here(op, retry)
+        except urllib.error.HTTPError:
+            raise
+        except OSError:
+            if not self._find_hub():
+                raise
+        return self._call_here(op, retry)
+
+    def _find_hub(self):
+        """The hub stopped answering where we reached it: try the other addresses it gave."""
+        now = time.monotonic()
+        if now < self.next_hunt:
+            return False
+        self.next_hunt = now + 300  # unreachable addresses take seconds each: not on every sync
+        link, here = self.link, self.link["url"]
+        for url in _hub_urls(link.get("urls")):
+            if url == here:
+                continue
+            try:
+                self._handshake(url, timeout=5)  # proves it's this Pi's hub, wherever it answers
+            except (OSError, ValueError, KeyError, TypeError, LinkError, NotLinked):
+                continue
+            log(f"the hub '{link['name']}' isn't answering at {here}, but it is at {url}: using that from now on")
+            link["url"] = url
+            _write_json(self.link_path, link)
+            self.next_hunt = 0.0
+            return True
+        return False
+
+    def _call_here(self, op, retry=True):
         if self.channel is None or time.monotonic() - self.channel_born > ROTATE_SECONDS:
             self._handshake()
         ch = self.channel
@@ -985,7 +1057,7 @@ class Player:
         except urllib.error.HTTPError as e:
             if e.code == 401 and retry:  # the hub restarted, or this session aged out
                 self.channel = None
-                return self._call(op, retry=False)
+                return self._call_here(op, retry=False)
             _raise_not_linked(e)
             raise
         try:
@@ -1008,6 +1080,10 @@ class Player:
                 return False
             server_time = config.pop("server_time", None)
             command = config.pop("command", None)
+            urls = config.pop("hub_urls", None)
+            if urls is not None and _hub_urls(urls) != self.link.get("urls"):
+                self.link["urls"] = _hub_urls(urls)
+                _write_json(self.link_path, self.link)
             if server_time:
                 self.skew = round((datetime.fromisoformat(server_time) - datetime.now()).total_seconds())
             self._download(config)
@@ -1258,6 +1334,40 @@ class Player:
             f"as '{reply.get('label')}'. The connection is end-to-end encrypted.")
         return 0
 
+    def set_hub(self, address):
+        """`tvctl set-hub ADDRESS`: the hub moved. Check it's this Pi's hub there, then use it."""
+        if not self.link:
+            log("This Pi isn't linked yet, so there's no hub to move: link it from the dashboard.")
+            return 1
+        try:
+            parts = urllib.parse.urlsplit(address if "://" in address else "http://" + address)
+            host, scheme = parts.hostname, parts.scheme
+            port = parts.port or urllib.parse.urlsplit(self.link["url"]).port or 8080
+        except ValueError:
+            host = scheme = None
+        if not host or scheme != "http":
+            log(f"'{address}' isn't a hub address like 192.168.1.20 or http://192.168.1.20:8080")
+            return 1
+        url = _url(host, port)
+        try:
+            self._handshake(url)
+        except LinkError:
+            log(f"Something answered at {url}, but it isn't the hub this Pi is linked to "
+                f"('{self.link['name']}'). If it's a new hub, run  sudo tvctl unlink  on this Pi, "
+                "then link it from that hub's dashboard.")
+            return 1
+        except NotLinked:
+            log(f"The hub at {url} doesn't know this Pi anymore. Run  sudo tvctl unlink, "
+                "then link it again from the dashboard.")
+            return 1
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            log(f"Problem: no hub answered at {url}: {getattr(e, 'reason', e)}")
+            return 1
+        self.link["url"] = url
+        _write_json(self.link_path, self.link)
+        log(f"OK: this Pi now reaches the hub '{self.link['name']}' at {url}.")
+        return 0
+
     def unlink(self):
         """`tvctl unlink`: tell the hub if it can be reached, then forget it."""
         if not self.link:
@@ -1377,6 +1487,7 @@ class Hub:
         self.sessions = {}  # session id -> encrypted session with a Pi; memory only
         self.nearby = {}    # Pi id -> a Pi announcing it wants linking; memory only
         self.linking = {}   # Pi id -> a link in progress (code on its TV); memory only
+        self.ips, self.ips_at = [], 0.0
         secret_path = os.path.join(data_dir, "secret")
         if not os.path.exists(secret_path):
             with open(secret_path, "w") as f:
@@ -1419,6 +1530,30 @@ class Hub:
                 os.remove(path)
             except FileNotFoundError:
                 pass
+
+    # --- where Pis can reach the hub
+
+    def saw_browser(self, host_header):
+        """Remember the address people open the dashboard at: the Pis can likely reach it too."""
+        try:
+            host = urllib.parse.urlsplit("//" + str(host_header or "")[:200]).hostname or ""
+        except ValueError:
+            return
+        if not re.fullmatch(r"[a-z0-9.\-]+|[0-9a-f:.]+", host) or host in ("localhost", "::1", "0.0.0.0") \
+                or host.endswith(".localhost") or host.startswith("127."):
+            return
+        if host != self.data.get("browser_host"):
+            with self.lock:
+                self.data["browser_host"] = host
+                self.save()
+
+    def addresses(self):
+        """Where Pis can reach this hub, best guess first. A Pi checks the hub's key wherever it connects."""
+        now = time.monotonic()
+        if now - self.ips_at > 60 or not self.ips_at:
+            self.ips, self.ips_at = _own_ips(), now
+        browser = self.data.get("browser_host")
+        return [_url(h, self.port) for h in _unique(([browser] if browser else []) + self.ips)][:5]
 
     # --- finding and linking Pis
 
@@ -1502,7 +1637,7 @@ class Hub:
         Y, keys = link_as_hub(code, pid, lk["X"])
         sig = self.identity.sign(keys["hub sign"] + self.identity.id.encode() + self.identity.pub)
         me = {"hub": self.identity.id, "pub": _b64(self.identity.pub), "sig": _b64(sig),
-              "name": self.name, "port": self.port}
+              "name": self.name, "port": self.port, "urls": self.addresses()}
         box = ChaCha20Poly1305(keys["encrypt"]).encrypt(_nonce(1), json.dumps(me).encode(), None)
         try:
             r = self._ask_pi(lk["ip"], lk["port"], "/pair/finish",
@@ -1643,6 +1778,7 @@ class Hub:
     # --- players
 
     def sync(self, pid, status, ip):
+        urls = self.addresses()
         with self.lock:
             displays = self.data["displays"]
             pairing = self.data["pairings"][pid]
@@ -1663,7 +1799,7 @@ class Hub:
                         {"id": p["id"], "start": p["start"], "end": p["end"]} for p in s["pictures"]]}
             reply = {"display": {"label": d["label"], "schedule": d["schedule"],
                                  "override": d.get("override")},
-                     "sets": sets, "server_time": _now_iso()}
+                     "sets": sets, "server_time": _now_iso(), "hub_urls": urls}
             restart = self._restart(name, time.time())
             if restart and restart["phase"] == "restarting" \
                     and self.status[name]["status"].get("done_command") != restart["id"]:
@@ -1993,6 +2129,7 @@ class HubHandler(BaseHTTPRequestHandler):
             if path == "/":
                 return self._send(200, LOGIN_PAGE.replace("{error}", ""), "text/html; charset=utf-8")
             raise Problem(401, "Please log in again.")
+        hub.saw_browser(self.headers.get("Host"))
 
         if path == "/":
             with open(os.path.join(HERE, "dashboard.html"), encoding="utf-8") as f:
@@ -2222,8 +2359,12 @@ def main(argv):
             return Player().check()
         elif cmd == "unlink":
             Player().unlink()
-            if shutil.which("systemctl") and os.path.exists("/etc/systemd/system/tvctl.service"):
-                subprocess.run(["systemctl", "restart", "tvctl.service"], check=False)
+            _restart_player_service()
+        elif cmd == "set-hub" and args:
+            code = Player().set_hub(args[0])
+            if code == 0:
+                _restart_player_service()
+            return code
         elif cmd == "on":
             log(tv_on())
         elif cmd == "off":
