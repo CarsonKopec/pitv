@@ -1,0 +1,85 @@
+"""Run the test suites, each in its own process and its own new folder.
+
+    python tests/run_all.py                  every suite
+    python tests/run_all.py linking crypto   only these
+    python tests/run_all.py --verbose        show every check as it runs
+    python tests/run_all.py --keep           keep the test folders (linking's has pictures of the simulated TV)
+
+Needs Python 3.8+ and the cryptography package; the suites that draw on the screen also need Pillow
+and are skipped without it (a hub doesn't need Pillow). The suites use TCP/UDP ports 18766-18834
+and 47812 on 127.0.0.1, so run one copy at a time.
+"""
+import os, shutil, subprocess, sys, tempfile, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SUITES = [  # name, needs Pillow, what it covers
+    ("crypto", False, "the cryptography on its own"),
+    ("minimal", False, "linking with only Python and the cryptography package"),
+    ("hub_service", False, "the hub as the installers run it, and a Pi linking to it"),
+    ("screen", True, "drawing pictures and text on the Pi's screen"),
+    ("linking", True, "discovery, link codes, the encrypted link, and attacks on it"),
+    ("features", True, "the dashboard's features end to end"),
+    ("restart", True, "Restart Pi"),
+]
+
+
+def main(args):
+    verbose = "--verbose" in args or "-v" in args
+    keep = "--keep" in args
+    wanted = [a for a in args if not a.startswith("-")]
+    unknown = set(wanted) - {name for name, *_ in SUITES}
+    if unknown:
+        sys.exit(f"No such suite: {', '.join(sorted(unknown))}. Suites: {', '.join(n for n, *_ in SUITES)}")
+    try:
+        import cryptography  # noqa: F401
+    except ImportError:
+        sys.exit("The cryptography package is missing: pip install cryptography  (Debian/Ubuntu: apt install python3-cryptography)")
+    try:
+        import PIL  # noqa: F401
+        have_pillow = True
+    except ImportError:
+        have_pillow = False
+
+    root = tempfile.mkdtemp(prefix="tvctl-tests-")
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+    results = []
+    for name, needs_pillow, what in SUITES:
+        if wanted and name not in wanted:
+            continue
+        if needs_pillow and not have_pillow:
+            print(f"SKIP  {name:12} {what} (needs Pillow: pip install pillow)")
+            results.append((name, None))
+            continue
+        folder = os.path.join(root, name)
+        start = time.time()
+        proc = subprocess.Popen([sys.executable, "-u", os.path.join(HERE, f"test_{name}.py"), folder], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+        lines = []
+        for line in proc.stdout:
+            lines.append(line)
+            if verbose:
+                print("      " + line, end="")
+        proc.wait()
+        passes = sum(line.startswith("PASS ") for line in lines)
+        ok = proc.returncode == 0 and any(line.strip() == "ALL PASSED" for line in lines)
+        print(f"{'ok  ' if ok else 'FAIL'}  {name:12} {passes:3} checks, {time.time() - start:4.0f} s   {what}")
+        if not ok and not verbose:
+            shown = [l for l in lines if l.startswith("FAIL ")] or lines[-25:]
+            for line in shown:
+                print("      " + line, end="")
+        results.append((name, ok))
+
+    failed = [n for n, ok in results if ok is False]
+    skipped = [n for n, ok in results if ok is None]
+    print()
+    if failed or keep:
+        print(f"Test folders kept in {root}")
+    else:
+        shutil.rmtree(root, ignore_errors=True)
+    print(f"{len(failed)} of {len(results) - len(skipped)} suites failed: {', '.join(failed)}" if failed
+          else f"All {len(results) - len(skipped)} suites passed" + (f" ({len(skipped)} skipped)" if skipped else "") + ".")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

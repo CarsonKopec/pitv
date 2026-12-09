@@ -337,6 +337,12 @@ desktop. Check that `ls /dev/fb0` finds the framebuffer.
 **A TV jumps to the Pi every time the Pi reboots.** Add `hdmi_ignore_cec_init=1` to
 `/boot/firmware/config.txt`.
 
+## Tests
+
+`python tests/run_all.py` runs the tests on any computer, with a real hub and simulated Pis
+(no Pi or TV needed), and `python tests/demo.py` lets you try the dashboard and linking
+without any hardware. See [tests/README.md](tests/README.md).
+
 ## Uninstalling the hub
 
 On Linux or in the container:
