@@ -43,10 +43,12 @@ DATA=/var/lib/tvctl-hub
 LIB=/usr/local/lib/tvctl
 WHERE="$(systemd-detect-virt 2>/dev/null || true)"
 
-echo "==> Installing Python and its cryptography library"
+echo "==> Installing Python, its cryptography library, and ffmpeg (which converts videos for the TVs)"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y python3 python3-cryptography tzdata
+apt-get install -y --no-install-recommends ffmpeg \
+  || echo "    Couldn't install ffmpeg: pictures work, but videos need it (apt install ffmpeg)."
 python3 - <<'EOF' || { echo "Python 3.8 or newer with the cryptography library is needed."; exit 1; }
 import sys
 from cryptography.hazmat.primitives.asymmetric import ed25519, x25519

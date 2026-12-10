@@ -1,12 +1,15 @@
 # Lobby TVs
 
 Each TV in the lobby has a Raspberry Pi plugged into its HDMI port. The Pi turns the TV on
-and off over the HDMI cable (HDMI-CEC) and shows pictures on it. You run all of them from
-one dashboard in a web browser, on a phone or a computer:
+and off over the HDMI cable (HDMI-CEC) and shows pictures and videos on it. You run all of
+them from one dashboard in a web browser, on a phone or a computer:
 
-- **Picture sets:** group pictures into sets like "Sunday announcements", "Youth night" or
-  "Welcome". Drag in as many pictures as you like at once. They're resized for the TV in
-  your browser before they upload, so even big phone photos go up quickly.
+- **Picture sets:** group pictures and videos into sets like "Sunday announcements", "Youth
+  night" or "Welcome". Drag in as many as you like at once. Pictures are resized for the TV
+  in your browser before they upload, so even big phone photos go up quickly. Videos are
+  converted on the hub into what a Pi plays smoothly.
+- **Export and Import:** download a set as a ZIP (its pictures and videos in order, with
+  their dates), to keep or to bring into another hub.
 - **Schedules:** each TV gets its own times, and each time says which sets to show.
   For example: Sunday 8:00 AM–1:00 PM shows "Sunday announcements" and "Welcome", and
   Wednesday 6:00–8:30 PM shows "Youth night". Outside its times, a TV goes to standby.
@@ -14,6 +17,9 @@ one dashboard in a web browser, on a phone or a computer:
   stops showing by itself after the event.
 - **Turn on now / Turn off now** for the moments that aren't on the schedule. The TV goes
   back to its schedule at the next scheduled change.
+- **Settings for each Pi**, starting with its **Wi-Fi**: see the networks around it, pick one
+  and type its password, all from the dashboard. If the Pi can't reach the hub through the new
+  network, it goes back to the one it was on by itself.
 - **Linking with a code, like AirPlay:** a new Pi shows up on the dashboard by itself with
   its name, IP address and details. Click **Link**, type the code that appears on its TV,
   and from then on everything between the hub and that Pi is end-to-end encrypted.
@@ -207,6 +213,9 @@ What's needed for that:
   download the release and run `setup-hub-windows.ps1` again; it still updates the TVs.
 - **Each Pi** needs version 3.2 or newer installed once by hand. Until then its card says it
   can't update from here.
+- **Version 3.3 adds videos**, which need ffmpeg on the hub and mpv on each Pi. Updating from
+  the dashboard only replaces tvctl itself: run `apt install ffmpeg` on the hub once (a Pi
+  installs mpv by itself). See [Videos](#videos).
 
 Updating by hand works as before: download the files and run the same setup command again
 (`setup-hub.sh` or `setup-hub-windows.ps1` on the hub, `setup.sh` on each Pi). Links and
@@ -233,22 +242,28 @@ each Pi, for example `sudo tvctl set-hub 192.168.0.56`.
 
 ## Using the dashboard
 
-1. **Pictures tab:** click **+ New picture set** and name it. Drag pictures onto the set,
-   or click **Choose pictures**. On a phone you can pick several from your camera roll.
-   For an event, open *Only show the next pictures between certain dates* before you add
-   the pictures.
-2. Click a picture to rename it, change its dates, move it earlier or later, move it to
-   another set, or delete it. On a computer you can also drag pictures to reorder them.
-   Each set has a setting for how long each picture stays on screen.
-3. **TVs tab:** click **Edit name and schedule** on a TV. Give it a friendly name, then
+1. **Pictures & videos tab:** click **+ New picture set** and name it. Drag pictures and
+   videos onto the set, or click **Choose files**. On a phone you can pick several from your
+   camera roll. For an event, open *Only show the next ones between certain dates* before you
+   add them.
+2. Click a picture or video to rename it, change its dates, move it earlier or later, move it
+   to another set, or delete it. On a computer you can also drag them to reorder them. Each
+   set has a setting for how long each picture stays on screen; a video plays to its end.
+   See [Videos](#videos) for what happens to a video after it uploads.
+3. **Export** on a set downloads it as a ZIP. **Import a set** (at the top of the tab) adds
+   a set from such a ZIP, on this hub or another one, as a new set next to the ones you have.
+4. **TVs tab:** click **Edit name and schedule** on a TV. Give it a friendly name, then
    **+ Add a time** for each stretch it should be on: pick the days, the times and the
    picture sets. Save.
-4. Each TV card shows what the TV is doing right now, which picture is up, whether the
-   TV answered, the Pi's model, temperature and free space, and any problem the Pi reports.
-5. **Restart Pi** (bottom right of a TV card) restarts that Pi, for when it's acting up
+5. Each TV card shows what the TV is doing right now, which picture or video is up, whether
+   the TV answered, the Pi's model, temperature and free space, a video it's downloading, and
+   any problem the Pi reports.
+6. **Restart Pi** (bottom right of a TV card) restarts that Pi, for when it's acting up
    but still online. A Pi that is already **Offline** can't get the message, so the button
    is grayed out. Unplug that Pi's power for a few seconds and plug it back in instead.
-6. **Remove this TV** (in **Edit name and schedule**) deletes the TV and its schedule and
+7. **Settings** on a TV card shows what its Pi is (model, system, MAC address) and lets you
+   change its Wi-Fi. See [Changing a Pi's Wi-Fi](#changing-a-pis-wi-fi).
+8. **Remove this TV** (in **Edit name and schedule**) deletes the TV and its schedule and
    unlinks its Pi: the next time the Pi checks in, it forgets the hub, turns its TV off and
    shows *Ready to link* again.
 
@@ -294,10 +309,81 @@ a checksum for each file. Keep two-factor sign-in on the GitHub account.
 | TCP 47812 | Pi | the hub's Link request and the code check |
 | UDP 47811 | Pi | the hub's beacon, so linked Pis find it if its address changes |
 
+### Videos
+
+After a video uploads, the hub converts it once, with ffmpeg, into what a Pi Zero 2 W plays
+smoothly with its hardware video decoder: H.264 in an MP4, at most 1920x1080 (never bigger
+than it was) and 30 frames a second. Its tile says *Converting for the TVs* until that's
+done, which takes about as long as the video, or less. iPhone videos (HDR) get their colours
+mapped for a normal TV. Location and other details in the file are dropped.
+
+Then each TV that shows the set downloads the video, a piece at a time, while it keeps
+showing its pictures. Its card says how far along it is, and the video joins the slideshow
+when it's all there and has passed its checksum. A video plays to its end, then the next
+picture or video shows. Videos play **without sound** unless you tick *Play its sound on
+the TVs* on the video: then the sound comes out of the TV, at the TV's own volume.
+
+What's needed:
+
+- **On the hub:** ffmpeg. `setup-hub.sh` installs it; if the hub was updated from the
+  dashboard from an older version, run `apt install ffmpeg` in its container (as root) once.
+  The dashboard says when it's missing. On a Windows hub, download ffmpeg from
+  https://ffmpeg.org/download.html and put `ffmpeg.exe` and `ffprobe.exe` (and any `.dll`
+  files next to them) in `C:\ProgramData\LobbyTVs\data\ffmpeg`.
+- **On each Pi:** the mpv video player. `setup.sh` installs it, and a Pi installs it by itself
+  the first time it has a video to play (its card says so; it takes a few minutes and needs
+  internet access). If that doesn't work, run `sudo apt install mpv` on it.
+- **Room:** a converted video is about 1 MB per second at most, so a 2-minute video is up to
+  about 120 MB. Uploads go up to 4 GB each (`TV_MAX_VIDEO_MB` on the hub to change that).
+  Check the free space on each TV's card. A video that's taken out of a TV's sets stays on
+  that Pi for a day (in case it comes back, as after *Turn off now* then *Turn on now*), or
+  until it needs the room.
+
+Videos upload in 16 MB pieces, so a hub behind Cloudflare (which takes at most 100 MB in one
+request) is fine, and an upload carries on after a short drop in the connection.
+
+A hub or Pi on a version before 3.3 shows a still from each video instead of the video.
+
+### Changing a Pi's Wi-Fi
+
+Click **Settings** on the TV's card, then **Look for networks**. Within a few seconds you see
+the networks that Pi can see from where it is, strongest first, with the one it's on marked
+*Connected*. Click one, type its password (a saved one needs none) and click **Join**. For a
+network that hides its name, use **Other network…** and type the name exactly.
+
+The Pi then:
+
+1. switches to the new network (the TV keeps showing its pictures; its card may say
+   *Switching Wi-Fi* and go offline for up to a minute),
+2. checks that it can reach the hub through it, for up to 90 seconds,
+3. keeps it if it can: from then on it's the first network the Pi joins, also after a restart.
+   If the password was wrong or the hub can't be reached through it (a guest network that's
+   kept apart from the rest, for example), the Pi goes back to the network it was on by
+   itself, and Settings says what happened.
+
+**Saved on this Pi** lists the networks it joins by itself when it can't find the one it's on.
+**Forget** removes one.
+
+Good to know:
+
+- The password goes to the Pi over its encrypted link. The hub keeps it in memory only until
+  the Pi has it, and doesn't write it down or log it. On the Pi it's saved the way Raspberry
+  Pi OS saves any Wi-Fi password: in a NetworkManager file only root can read.
+- This needs Raspberry Pi OS Bookworm or newer (which uses NetworkManager) and tvctl 3.3 or
+  newer on the Pi. Networks that need a username as well as a password (WPA-Enterprise, as
+  in some offices and schools) and the old WEP security can't be set up from the dashboard.
+- A Pi Zero 2 W only sees 2.4 GHz networks, so a 5 GHz-only network won't be in its list.
+- To stop Wi-Fi changes from the dashboard on a Pi, put `TV_NMCLI=off` in its
+  `/etc/tvctl.env` and run `sudo systemctl restart tvctl`.
+
 ## Good to know
 
 - **Ended pictures** stay in their set (grayed out, marked *Ended*) until you delete them,
   so you can reuse a poster next year by changing its dates.
+- **New pictures and videos show up by themselves:** a TV checks in with the hub every 5
+  seconds, so something new joins the slideshow at its place in the set within a few seconds
+  (a video once it has downloaded). The TV doesn't need to be turned off and on, and neither
+  does the Pi. Deleting one takes it off the TVs just as quickly.
 - **Backups:** everything the hub knows is in one folder: `/var/lib/tvctl-hub` on Linux and
   in a Proxmox container (Proxmox's own backup of the container covers it), or
   `C:\ProgramData\LobbyTVs\data` on Windows. Copy it somewhere safe now and then, and keep
@@ -315,6 +401,28 @@ a checksum for each file. Keep two-factor sign-in on the GitHub account.
   can be linked again, for example to a new hub).
 
 ## Troubleshooting
+
+**A Pi lost its Wi-Fi** (its card says *Offline*, and Settings can't reach it). If you just
+changed its network from Settings, give it two minutes: it goes back by itself if the new one
+didn't work. If the router's Wi-Fi name or password changed, the Pi can't get on by itself:
+plug a keyboard into it (the TV shows a login prompt after you press a key, or use
+Ctrl+Alt+F2), log in and run `sudo nmtui` (choose *Activate a connection*), or
+`sudo nmcli device wifi connect "NETWORK NAME" password "PASSWORD"`. Before changing the
+router's password, it's easier to put each Pi on another network the hub can be reached
+through (from Settings), then move it back once the router has its new password.
+
+**A video says *Couldn't convert this video*.** Click it to see why. A file without video in
+it, or one ffmpeg can't read, can't be converted: export it again from the program that made
+it (as MP4 if it offers that) and upload that. If it says ffmpeg is missing, see
+[Videos](#videos).
+
+**A TV plays pictures but not videos.** Look at its card. *Can't play videos: the video
+player (mpv) isn't installed* means the Pi couldn't install mpv by itself: run
+`sudo apt install mpv` on it. *Couldn't play the video …* shows what mpv said; that video is
+skipped for 10 minutes while the rest carry on. To see more, run
+`journalctl -u tvctl -n 50` on the Pi. A video with sound that plays silently: check that the
+TV isn't muted, then try `TV_AUDIO_DEVICE=alsa/hdmi:CARD=vc4hdmi,DEV=0` in `/etc/tvctl.env`
+on the Pi and `sudo systemctl restart tvctl` (`mpv --audio-device=help` lists the choices).
 
 **A Pi doesn't show up under Nearby Pis.** Check that its TV says *Ready to link* (if it
 shows pictures, it's already linked to a hub: run `sudo tvctl unlink` on it first). Then
@@ -425,7 +533,8 @@ rm /etc/systemd/system/tvctl-hub.service /etc/systemd/system/tvctl-hub-update.*
 userdel lobbytv
 ```
 
-Then delete `/var/lib/tvctl-hub` if you don't need the pictures anymore.
+Then delete `/var/lib/tvctl-hub` if you don't need the pictures anymore (Export the sets
+you want to keep first).
 
 On Windows, in PowerShell as administrator:
 

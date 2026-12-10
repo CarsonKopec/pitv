@@ -8,15 +8,17 @@ Then open:
 
 lobby-left and cafe-tv show up under Nearby Pis by themselves. hall-tv doesn't announce itself:
 add it with "Add one by IP address" and 127.0.0.1. Restart Pi works too (a simulated Pi is back
-about 20 seconds later). Ctrl+C stops everything. Needs Pillow and the cryptography package.
+about 20 seconds later). Settings on a TV's card shows made-up Wi-Fi networks around it: their
+password is  demo-wifi-pass  (try a wrong one too). Ctrl+C stops everything. Needs Pillow and the cryptography package;
+videos need ffmpeg too (a simulated TV stays black while a video "plays").
 Nothing is sent out on the network: announcements and beacons go to 127.0.0.1 only.
 """
-import os, subprocess, sys, tempfile, threading, time
+import json, os, subprocess, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from lobbytest import SRC, command, simulated_pi
+from lobbytest import FAKE_NMCLI, SRC, command, simulated_pi
 
 HUB_PORT, DISCOVERY, VIEWER = 18770, 18771, 18769
 PIS = [  # name, link port, beacon port, announces itself
@@ -49,14 +51,32 @@ hub = start(["hub", str(HUB_PORT), "--data", os.path.join(root, "hub")], hub_env
 reboot = os.path.join(root, "reboot.py")
 with open(reboot, "w") as f:
     f.write("import os, signal\nos.kill(os.getppid(), signal.SIGTERM)\n")
+# Videos "play" for 8 seconds each (a simulated TV can't show them: it stays black meanwhile)
+player = os.path.join(root, "player.py")
+with open(player, "w") as f:
+    f.write("import time\ntime.sleep(8)\n")
 pis = {}
 for name, link_port, beacon_port, announces in PIS:
     folder = os.path.join(root, name)
     os.makedirs(folder)
     sim = simulated_pi(folder)
+    nm, nm_state = os.path.join(folder, "nm"), os.path.join(folder, "nm-state.json")
+    os.makedirs(nm)
+    with open(nm_state, "w", encoding="utf-8") as f:  # the Wi-Fi around this Pi (see fake_nmcli.py)
+        json.dump({"device": "wlan0", "active": "5d0c3f0e-7a51-4f3e-9d0a-000000000001", "networks": [
+            {"ssid": "Church-Staff", "signal": 74, "security": "WPA2", "password": "demo-wifi-pass"},
+            {"ssid": "Church-Guest", "signal": 81, "security": ""},
+            {"ssid": "Youth Room", "signal": 52, "security": "WPA2 WPA3", "password": "demo-wifi-pass"},
+            {"ssid": "Sanctuary AV", "signal": 38, "security": "WPA3", "password": "demo-wifi-pass"},
+            {"ssid": "Office (staff login)", "signal": 30, "security": "WPA2 802.1X"},
+            {"ssid": "", "signal": 22, "security": "WPA2", "password": "demo-wifi-pass", "hidden": True}],
+            "profiles": [{"uuid": "5d0c3f0e-7a51-4f3e-9d0a-000000000001", "id": "preconfigured", "ssid": "Church-Staff",
+                          "psk": "demo-wifi-pass", "key_mgmt": "wpa-psk", "autoconnect": True, "priority": 0,
+                          "hidden": False, "file": None}]}, f)
     env = dict(os.environ, TV_NAME=name, TV_CACHE=os.path.join(folder, "cache"), TV_PAIR_PORT=str(link_port),
                TV_BEACON_PORT=str(beacon_port), TV_ANNOUNCE_TO=f"127.0.0.1:{DISCOVERY if announces else 9}",
-               TV_REBOOT_CMD=command(sys.executable, reboot), PYTHONIOENCODING="utf-8")
+               TV_REBOOT_CMD=command(sys.executable, reboot), TV_VIDEO_PLAYER=command(sys.executable, player),
+               TV_NMCLI=FAKE_NMCLI, TV_NM_DIR=nm, FAKE_NM_STATE=nm_state, PYTHONIOENCODING="utf-8")
     pis[name] = {"env": env, "fb": sim.fb, "proc": None, "down_since": None}
 
 

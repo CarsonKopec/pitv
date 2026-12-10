@@ -2,9 +2,9 @@
 """tvctl: lobby TVs run by Raspberry Pis over HDMI, managed from one dashboard.
 
 Every Pi runs `tvctl player`. It turns its TV on and off over HDMI-CEC and shows
-pictures on it, following the schedule and picture sets it gets from the hub.
-One computer runs `tvctl hub`: the dashboard where you upload pictures, group them
-into sets, set each TV's schedule, and link new Pis.
+pictures and videos on it, following the schedule and picture sets it gets from the hub.
+One computer runs `tvctl hub`: the dashboard where you upload pictures and videos, group
+them into sets, set each TV's schedule, and link new Pis.
 
 A new Pi announces itself on the local network. The dashboard lists it under
 "Nearby Pis"; click Link and type the code the Pi shows on its TV. From then on
@@ -29,6 +29,14 @@ settings (environment, or KEY=value lines in /etc/tvctl.env):
   TV_HUB_DATA   where the hub keeps pictures, settings and keys (default
                 /var/lib/tvctl-hub, or C:\\ProgramData\\LobbyTVs\\data on Windows)
   TV_HUB_NAME   the hub's name, shown on a TV when it gets linked (default: hostname)
+  TV_FFMPEG     the hub's ffmpeg, which converts videos (default: the one on the PATH,
+                or DATA/ffmpeg/ffmpeg); ffprobe has to be in the same folder
+  TV_MAX_VIDEO_MB, TV_MAX_IMPORT_MB
+                the biggest video upload and set import the hub takes (4096 and 16384)
+  TV_VIDEO_PLAYER  a Pi's video player command; the file goes at the end (default: mpv)
+  TV_AUDIO_DEVICE  where a Pi plays a video's sound, as mpv's --audio-device (default: auto)
+  TV_NMCLI      the Pi's nmcli, for changing its Wi-Fi from the dashboard (default: nmcli;
+                off: no Wi-Fi changes from the dashboard on this Pi)
 
 network ports: TCP 8080 on the hub (dashboard and encrypted Pi traffic); UDP 47810 on
 the hub (Pis announcing themselves); UDP 47811 and TCP 47812 on each Pi (the hub's
@@ -41,6 +49,7 @@ import io
 import json
 import os
 import platform
+import queue
 import re
 import secrets
 import shlex
@@ -50,16 +59,19 @@ import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+import zipfile
 from datetime import datetime, timedelta
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.2.1"
+VERSION = "3.3"
 HERE = os.path.dirname(os.path.realpath(__file__))
 UPDATE_REPO = os.environ.get("TV_UPDATE_REPO", "CarsonKopec/pitv")  # releases on GitHub come from here
 UPDATE_API = os.environ.get("TV_UPDATE_API", "https://api.github.com").rstrip("/")
@@ -81,7 +93,11 @@ ONLINE_SECONDS = 30     # a player not heard from in this long shows as offline
 TV_CHECK_SECONDS = 60   # how often players ask their TV whether it is on
 SESSION_DAYS = 30       # how long a dashboard login lasts
 RESTART_GIVE_UP = 300   # a Pi not back this long after "Restart Pi" gets flagged on the dashboard
-MAX_UPLOAD = 25 * 1024 * 1024
+MAX_UPLOAD = 25 * 1024 * 1024  # a picture (the dashboard sends them already fitted to 1920x1080)
+MAX_VIDEO = int(os.environ.get("TV_MAX_VIDEO_MB", "4096")) * 1024 * 1024
+MAX_IMPORT = int(os.environ.get("TV_MAX_IMPORT_MB", "16384")) * 1024 * 1024
+UPLOAD_CHUNK = 16 * 1024 * 1024  # videos and imports come in pieces: proxies limit one request's size
+VIDEO_CHUNK = 2 * 1024 * 1024    # and Pis download videos in pieces
 
 DISCOVERY_PORT = int(os.environ.get("TV_DISCOVERY_PORT", "47810"))  # UDP, hub: Pis announce here
 BEACON_PORT = 47811     # UDP, Pi: the hub's beacon, so a Pi can follow it to a new address
@@ -342,6 +358,16 @@ def show_picture(path):
     screen = Image.new("RGB", (width, height))
     screen.paste(img, ((width - img.width) // 2, (height - img.height) // 2))
     _write_fb(_pack(screen, bpp), width, height, bpp, stride)
+
+
+def _mpv_args(mpv, path, sound, audio_device="auto"):
+    """mpv full screen on the console (no desktop needed), with the Pi's hardware video decoder."""
+    return [mpv, "--no-config", "--msg-level=all=error", "--term-osd=no", "--input-terminal=no",
+            "--no-input-default-bindings", "--input-vo-keyboard=no", "--no-osc", "--osd-level=0",
+            "--fullscreen", "--keep-open=no", "--loop-file=no", "--cursor-autohide=always",
+            "--vo=gpu,drm", "--gpu-context=drm", "--hwdec=v4l2m2m-copy",
+            *([f"--audio-device={audio_device}", "--audio-channels=stereo"] if sound else ["--no-audio"]),
+            "--", path]
 
 
 def blank_screen():
@@ -810,6 +836,365 @@ def _raise_not_linked(http_error):
         raise NotLinked()
 
 
+# ---------------------------------------------------------------- Wi-Fi
+# A Pi's Wi-Fi is changed from its Settings on the dashboard, through NetworkManager (Raspberry Pi OS
+# from Bookworm on). The request comes with a check-in, over the encrypted link. A password goes into a
+# root-only profile file, never onto a command line or into the logs. A new network has to reach the
+# hub within WIFI_CHECK seconds, or the Pi goes back to the network it was on. The new profile only
+# joins by itself at boot once that check has passed, so a power cut halfway can't strand the Pi.
+
+WIFI_CHECK = 90          # seconds a new network gets to reach the hub before the Pi goes back
+WIFI_KEEP = 600          # how long the dashboard shows a scan's networks, or how a change went
+WIFI_SEND = 120          # how long the hub keeps a Wi-Fi request for a Pi that hasn't come for it
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+class WiFiError(Exception):
+    pass
+
+
+def _wifi_name_ok(ssid):
+    return isinstance(ssid, str) and 1 <= len(ssid.encode()) <= 32 and ssid.isprintable()
+
+
+def _wifi_password_ok(password):
+    """WPA: 8 to 63 characters you can type, or the 64-digit hex key."""
+    return isinstance(password, str) and (8 <= len(password) <= 63 and all(" " <= c <= "~" for c in password)
+                                          or re.fullmatch(r"[0-9A-Fa-f]{64}", password) is not None)
+
+
+def _wifi_kind(security):
+    """nmcli's SECURITY column -> open, owe, wpa (WPA2, or WPA2/WPA3 together), sae (WPA3 only),
+    enterprise or wep (the last two can't be set up from the dashboard)."""
+    words = set(security.split())
+    if "802.1X" in words:
+        return "enterprise"
+    if words & {"WPA1", "WPA2"}:
+        return "wpa"
+    if "WPA3" in words:
+        return "sae"
+    if words & {"OWE", "OWE-TM"}:
+        return "owe"
+    if "WEP" in words:
+        return "wep"
+    return "open"
+
+
+def _nm_split(line):
+    """One line of nmcli's terse output: fields split on ':'; a backslash keeps the next character as is."""
+    fields, cur, i = [], [], 0
+    while i < len(line):
+        if line[i] == "\\" and i + 1 < len(line):
+            cur.append(line[i + 1])
+            i += 2
+            continue
+        if line[i] == ":":
+            fields.append("".join(cur))
+            cur = []
+        else:
+            cur.append(line[i])
+        i += 1
+    fields.append("".join(cur))
+    return fields
+
+
+def _kf_value(text):
+    """A string for a NetworkManager profile (a GLib key file): backslashes and spaces escaped."""
+    return text.replace("\\", "\\\\").replace(" ", "\\s")
+
+
+def _kf_ssid(ssid):
+    """A network name as NetworkManager writes one: plain if that's unambiguous, else as its bytes."""
+    if ssid.isprintable() and not ssid.isdigit() and not re.search(r"[;\\]|^\s|\s$", ssid):
+        return _kf_value(ssid)
+    return "".join(f"{b};" for b in ssid.encode())
+
+
+def _int(text):
+    try:
+        return int(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _why_not_joined(message):
+    m = message.lower()
+    if "secrets were required" in m or "802-1x supplicant" in m or "psk" in m:
+        return "the password was wrong"
+    if "no network with ssid" in m or "not found" in m:
+        return "it can't see that network from where it is"
+    if "timeout" in m or "timed out" in m:
+        return "the network didn't let it on in time (a wrong password, or too far from the router?)"
+    if "ip configuration" in m or "dhcp" in m:
+        return "the network didn't give it an address"
+    return message
+
+
+class WiFi:
+    """The Pi's Wi-Fi through nmcli (TV_NMCLI: another command for tests, or off)."""
+
+    def __init__(self, cfg, record_path):
+        cmd = cfg.get("TV_NMCLI", "nmcli")
+        self.cmd = None if cmd.strip().lower() in ("", "off", "no", "0", "false") else shlex.split(cmd)
+        self.dir = cfg.get("TV_NM_DIR", "/etc/NetworkManager/system-connections")
+        self.record_path = record_path  # a switch in progress: {"new", "target", "old", "ssid", "old_ssid"}
+        self._state, self._state_at = None, -1e9
+        self._ssids = {}  # profile uuid -> its network's name
+
+    def _run(self, *args, timeout=30):
+        try:
+            r = subprocess.run(self.cmd + [str(a) for a in args], capture_output=True, timeout=timeout,
+                               encoding="utf-8", errors="replace", env=dict(os.environ, LC_ALL="C.UTF-8"))
+        except FileNotFoundError:
+            raise WiFiError("This Pi doesn't have NetworkManager (nmcli), which Raspberry Pi OS has from Bookworm "
+                            "on. On an older system, change its Wi-Fi with  sudo raspi-config")
+        except subprocess.TimeoutExpired:
+            raise WiFiError("NetworkManager didn't answer in time")
+        if r.returncode != 0:
+            text = " ".join((r.stderr or r.stdout).split())
+            raise WiFiError(re.sub(r"^Error:\s*", "", text)[:300] or f"nmcli failed (exit code {r.returncode})")
+        return r.stdout
+
+    # --- what it's on
+
+    def state(self, fresh=False):
+        """{"can", "why", "device", "ssid", "signal", "uuid" (the profile in use), "saved": [...]}.
+        Kept 30 seconds: it goes out with every check-in."""
+        if not fresh and time.monotonic() - self._state_at < 30:
+            return self._state
+        st = {"can": False, "why": "", "device": None, "ssid": None, "signal": None, "uuid": None, "saved": []}
+        if self.cmd is None:
+            st["why"] = "Wi-Fi settings are turned off on this Pi (TV_NMCLI=off in /etc/tvctl.env)"
+        else:
+            try:
+                st.update(self._read_state())
+                st["can"] = True
+            except WiFiError as e:
+                st["why"] = str(e)
+            except Exception as e:
+                st["why"] = f"couldn't read the Wi-Fi settings: {e}"
+            if st["can"] and not os.access(self.dir, os.W_OK):
+                st["can"], st["why"] = False, f"tvctl can't save Wi-Fi networks in {self.dir} (is it running as root?)"
+        self._state, self._state_at = st, time.monotonic()
+        return st
+
+    def _read_state(self):
+        dev = None
+        for line in self._run("-t", "-f", "DEVICE,TYPE,STATE", "device", "status").splitlines():
+            f = _nm_split(line)
+            if len(f) >= 3 and f[1] == "wifi":
+                dev = f[0]
+                break
+        if not dev:
+            raise WiFiError("This Pi has no Wi-Fi")
+        out = {"device": dev}
+        for line in self._run("-t", "-f", "IN-USE,SSID,SIGNAL", "device", "wifi", "list",
+                              "--rescan", "no", "ifname", dev).splitlines():
+            f = _nm_split(line)
+            if len(f) >= 3 and f[0] == "*":
+                out["ssid"], out["signal"] = f[1], _int(f[2])
+                break
+        saved, profiles = [], self._run("-t", "-f", "NAME,UUID,TYPE,AUTOCONNECT-PRIORITY,ACTIVE,DEVICE",
+                                        "connection", "show")
+        for line in profiles.splitlines():
+            f = _nm_split(line)
+            if len(f) < 6 or f[2] not in ("802-11-wireless", "wifi") or not UUID_RE.fullmatch(f[1]):
+                continue
+            if f[1] not in self._ssids:
+                got = self._run("-g", "802-11-wireless.ssid", "connection", "show", "uuid", f[1])
+                self._ssids[f[1]] = _nm_split(got.rstrip("\r\n"))[0]
+            saved.append({"uuid": f[1], "name": f[0], "ssid": self._ssids[f[1]], "priority": _int(f[3]) or 0})
+            if f[4] == "yes" and f[5] == dev:
+                out["uuid"] = f[1]
+        out["saved"] = saved
+        return out
+
+    def _ready(self):
+        st = self.state(fresh=True)
+        if not st["can"]:
+            raise WiFiError(st["why"])
+        return st
+
+    # --- what's around
+
+    def scan(self):
+        """The networks it can see: [{"ssid", "signal", "kind", "in_use", "saved"}], best first."""
+        st = self._ready()
+        args = ("-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "device", "wifi", "list")
+        try:
+            text = self._run(*args, "--rescan", "yes", "ifname", st["device"], timeout=45)
+        except WiFiError:  # "scanning not allowed" right after another scan: what it saw last
+            text = self._run(*args, "ifname", st["device"], timeout=45)
+        saved, best = {p["ssid"] for p in st["saved"]}, {}
+        for line in text.splitlines():
+            f = _nm_split(line)
+            if len(f) < 4 or not f[1].strip():
+                continue  # a hidden network: no name to show
+            n = {"ssid": f[1], "signal": _int(f[2]) or 0, "kind": _wifi_kind(f[3]), "in_use": f[0] == "*",
+                 "saved": f[1] in saved}
+            old = best.get(n["ssid"])  # one network, several access points: the strongest
+            if old:
+                n["in_use"] = n["in_use"] or old["in_use"]
+                if old["signal"] > n["signal"]:
+                    n["signal"], n["kind"] = old["signal"], old["kind"]
+            best[n["ssid"]] = n
+        return sorted(best.values(), key=lambda n: (not n["in_use"], -n["signal"], n["ssid"].lower()))[:40]
+
+    def _kind_of(self, ssid, dev):
+        for rescan in ("no", "yes"):
+            try:
+                text = self._run("-t", "-f", "SSID,SECURITY", "device", "wifi", "list", "--rescan", rescan,
+                                 "ifname", dev, timeout=45)
+            except WiFiError:
+                continue
+            for line in text.splitlines():
+                f = _nm_split(line)
+                if len(f) >= 2 and f[0] == ssid:
+                    return _wifi_kind(f[1])
+        return None
+
+    # --- joining one
+
+    def connect(self, ssid, password, hidden, before, reached_hub):
+        """Join ssid. before() runs just ahead of the switch; reached_hub() waits for a check-in through
+        the new network. If either part fails, back to the network it was on. Returns what happened;
+        raises WiFiError with what went wrong."""
+        st = self._ready()
+        dev, old = st["device"], st["uuid"]
+        old_ssid = st["ssid"] or next((p["ssid"] for p in st["saved"] if p["uuid"] == old), None)
+        same = [p for p in st["saved"] if p["ssid"] == ssid]
+        new = None
+        if password or not same:
+            kind = self._kind_of(ssid, dev)
+            if kind is None and not hidden:
+                raise WiFiError(f"Can't see “{ssid}” from here. If it's a hidden network, use Other network.")
+            if kind is None:
+                kind = "wpa" if password else "open"
+            if kind == "enterprise":
+                raise WiFiError(f"“{ssid}” needs a username as well as a password (WPA-Enterprise), "
+                                "which can't be set up from the dashboard.")
+            if kind == "wep":
+                raise WiFiError(f"“{ssid}” uses WEP, an old kind of security that can't be set up from the dashboard.")
+            if kind in ("wpa", "sae") and not password:
+                raise WiFiError(f"“{ssid}” needs a password.")
+            new = self._add(ssid, password if kind in ("wpa", "sae") else None, hidden, kind, dev)
+            target = new
+        else:
+            target = max(same, key=lambda p: p["priority"])["uuid"]
+        self._record({"new": new, "target": target, "old": old, "ssid": ssid, "old_ssid": old_ssid})
+        before()
+        log(f"Wi-Fi: switching from {old_ssid or 'no network'} to {ssid}")
+        try:
+            self._run("--wait", "45", "connection", "up", "uuid", target, timeout=75)
+        except WiFiError as e:
+            back = self._undo(new, old, old_ssid)
+            raise WiFiError(f"Couldn't join “{ssid}”: {_why_not_joined(str(e))}.{back}")
+        if not reached_hub():
+            back = self._undo(new, old, old_ssid)
+            raise WiFiError(f"Joined “{ssid}”, but couldn't reach the hub through it.{back}")
+        # Keep it: it joins by itself from now on, ahead of the other saved networks.
+        top = max([p["priority"] for p in st["saved"] if p["uuid"] != target] + [-1])
+        try:
+            self._run("connection", "modify", "uuid", target, "connection.autoconnect", "yes",
+                      "connection.autoconnect-priority", str(min(top + 1, 999)))
+        except WiFiError as e:
+            log(f"Wi-Fi: couldn't make {ssid} the first choice: {e}")
+        if new:  # the same network saved before, with an older password
+            for p in same:
+                try:
+                    self._run("connection", "delete", "uuid", p["uuid"])
+                except WiFiError:
+                    pass
+        self._record(None)
+        self._state_at = -1e9
+        return f"Now on “{ssid}”."
+
+    def _add(self, ssid, password, hidden, kind, dev):
+        """A new profile, written as a root-only file so the password stays off command lines."""
+        uid = str(uuid.uuid4())
+        lines = ["[connection]", f"id={_kf_value(ssid)}", f"uuid={uid}", "type=wifi", f"interface-name={dev}",
+                 "autoconnect=false", "", "[wifi]", "mode=infrastructure", f"ssid={_kf_ssid(ssid)}"]
+        if hidden:
+            lines.append("hidden=true")
+        if kind == "owe":
+            lines += ["", "[wifi-security]", "key-mgmt=owe"]
+        elif password:
+            lines += ["", "[wifi-security]", "key-mgmt=" + ("sae" if kind == "sae" else "wpa-psk"),
+                      f"psk={_kf_value(password)}"]
+        lines += ["", "[ipv4]", "method=auto", "", "[ipv6]", "method=auto", ""]
+        path = os.path.join(self.dir, f"lobbytv-{uid[:8]}.nmconnection")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines))
+        try:
+            self._run("connection", "load", path)
+            if uid not in self._run("-t", "-f", "UUID", "connection", "show"):
+                raise WiFiError("it isn't in the list after loading")
+        except WiFiError as e:
+            _remove(path)
+            raise WiFiError(f"NetworkManager didn't take the settings for “{ssid}”: {e}")
+        return uid
+
+    def _undo(self, new, old, old_ssid):
+        """Back to the network it was on. Returns a sentence for the dashboard."""
+        if new:
+            try:
+                self._run("connection", "delete", "uuid", new)
+            except WiFiError as e:
+                log(f"Wi-Fi: couldn't remove the new network's profile: {e}")
+        back = ""
+        if old:
+            try:
+                self._run("--wait", "45", "connection", "up", "uuid", old, timeout=75)
+                back = f" It went back to “{old_ssid}”." if old_ssid else " It went back to the network it was on."
+            except WiFiError as e:
+                back = (f" Going back to “{old_ssid}” didn't work either ({e}); NetworkManager keeps trying "
+                        "its saved networks by itself.")
+        self._record(None)
+        self._state_at = -1e9
+        log("Wi-Fi: went back" + (f" to {old_ssid}" if old_ssid else ""))
+        return back
+
+    def _record(self, data):
+        if data is None:
+            _remove(self.record_path)
+        else:
+            _write_json(self.record_path, data)
+
+    def recover(self):
+        """A switch cut short (tvctl restarted, or the power went): back to where it was. Returns what
+        happened, or None if there was nothing to do."""
+        try:
+            rec = _read_json(self.record_path, None)
+        except ValueError:
+            rec = None
+        if not isinstance(rec, dict):
+            self._record(None)
+            return None
+        log(f"Wi-Fi: a switch to {rec.get('ssid')} was cut short: undoing it")
+        try:
+            active = self.state(fresh=True).get("uuid")
+        except Exception:
+            active = None
+        old = rec.get("old") if active != rec.get("old") else None  # already back on it (after a reboot)
+        back = self._undo(rec.get("new"), old, rec.get("old_ssid"))
+        return f"A switch to “{rec.get('ssid')}” was cut short (the Pi restarted).{back}"
+
+    # --- forgetting one
+
+    def forget(self, uid):
+        st = self._ready()
+        p = next((p for p in st["saved"] if p["uuid"] == uid), None)
+        if not p:
+            raise WiFiError("That network isn't saved on this Pi anymore.")
+        if uid == st["uuid"]:
+            raise WiFiError(f"It's on “{p['ssid']}” right now. Join another network first.")
+        self._run("connection", "delete", "uuid", uid)
+        self._ssids.pop(uid, None)
+        self._state_at = -1e9
+        return f"Forgot “{p['ssid']}”."
+
+
 class Player:
     def __init__(self):
         cfg = _settings()
@@ -841,6 +1226,22 @@ class Player:
         except ValueError:
             self.config = None
         self.config = self.config or {"display": {}, "sets": {}}
+        # Videos: played with mpv (or TV_VIDEO_PLAYER), downloaded a piece at a time.
+        self.video_cmd = shlex.split(cfg["TV_VIDEO_PLAYER"]) if cfg.get("TV_VIDEO_PLAYER") else None
+        self.audio_device = cfg.get("TV_AUDIO_DEVICE") or "auto"
+        self.auto_install = cfg.get("TV_VIDEO_INSTALL", "on").lower() not in ("off", "no", "0", "false")
+        self.video = None           # the video playing: {"id", "name", "proc", "log", "until"}
+        self.video_error = ""       # why the last video didn't play
+        self.skip_video = {}        # video id -> when to try a video that didn't play again
+        self.fetch = []             # videos still to download, in the order they're shown
+        self.fetching = None        # the one downloading: {"id", "name", "done", "total", "hash"}
+        self.fetch_retry = 0.0
+        self.fetch_error = ""
+        self.fetch_bad = {}         # video id -> downloads of it that failed their checksum
+        self.unwanted = {}          # video id -> since when it's in none of this TV's sets
+        self.player_state = ""      # "" or "installing" or "failed: why" (installing mpv)
+        self.install_retry = 0.0
+        self._mpv_path, self._mpv_at = None, -1e9
         self.wanted = ("off", [], "starting", None, None)
         self.power = None           # what we last told the TV: "on" / "off"
         self.power_retry = 0.0
@@ -877,6 +1278,14 @@ class Player:
         self.drawn = None           # the message on screen while waiting to be linked
         self.hold_until = 0.0       # keep the "Linked" message up until then
         self._info, self._info_at = {}, -1e9
+        self.synced_at = -1e9       # when a check-in last reached the hub
+        self.sync_soon = False      # check in at the next turn of the loop, not in SYNC_SECONDS
+        # Wi-Fi, changed from the Pi's Settings on the dashboard (see "Wi-Fi" above)
+        self.wifi = WiFi(cfg, os.path.join(self.cache, "wifi-switch.json"))
+        self.wifi_done = ""         # the last Wi-Fi request taken on
+        self.wifi_job = None        # how the last one went: {"id", "action", "ssid", "state", "message", "at"}
+        self.wifi_scan = None       # the networks it saw: {"id", "at", "networks"}
+        self.wifi_busy = False
 
     def system(self):
         if time.monotonic() - self._info_at > 60:
@@ -1009,6 +1418,8 @@ class Player:
 
     def forget_link(self, why=None):
         """Back to waiting to be linked: drop the hub, its schedule and its pictures."""
+        self._end_video()
+        self.fetch, self.fetching = [], None
         with self.pair_lock:
             for path in (self.link_path, self.config_path):
                 try:
@@ -1123,6 +1534,8 @@ class Player:
         error, changed = "", False
         try:
             config = json.loads(self._call({"op": "sync", "status": self.status()}))
+            self.synced_at = time.monotonic()
+            wifi = config.pop("wifi", None)  # never saved: it can carry a Wi-Fi password
             if config.get("unlink"):
                 self.forget_link("the hub unlinked this Pi; waiting to be linked again")
                 try:
@@ -1151,6 +1564,8 @@ class Player:
                 changed = True
             if command and command.get("id") and command["id"] != self.done_command:
                 self._carry_out(command)
+            if isinstance(wifi, dict) and isinstance(wifi.get("id"), str) and wifi["id"] != self.wifi_done:
+                self._wifi_request(wifi)
         except NotLinked:
             if not self.link.get("confirmed"):
                 self.forget_link("the hub didn't keep the link; waiting to be linked again")
@@ -1195,6 +1610,100 @@ class Player:
             self.restart_error = ""
         except Exception as e:
             self._restart_failed(e)
+
+    # --- Wi-Fi (see "Wi-Fi" above for how it works)
+
+    def _wifi_request(self, req):
+        """Look for networks, join one or forget one, as asked from the Pi's Settings on the dashboard.
+        The work runs on its own thread: the slideshow and the check-ins carry on meanwhile."""
+        self.wifi_done = req["id"]
+        self.sync_soon = True  # tells the hub it arrived
+        action, ssid = req.get("action"), req.get("ssid")
+        job = {"id": req["id"], "action": action, "ssid": ssid if isinstance(ssid, str) else None,
+               "state": "working", "message": "", "at": _now_iso()}
+        work = None
+        if action == "scan":
+            work = self._wifi_scan
+        elif action == "connect" and _wifi_name_ok(ssid) \
+                and (req.get("password") is None or _wifi_password_ok(req.get("password"))):
+            work = self._wifi_connect
+        elif action == "forget" and UUID_RE.fullmatch(str(req.get("uuid"))):
+            work = self._wifi_forget
+        if self.wifi_busy:  # the hub refuses these: one sent just before the Pi said it was busy
+            log(f"Wi-Fi: ignoring a request to {action}: still busy with the last one")
+            return
+        if not work:
+            job.update(state="failed", message="The Pi didn't understand that request.")
+        else:
+            self.wifi_busy = True
+            threading.Thread(target=self._wifi_work, args=(work, req, job), daemon=True).start()
+        self.wifi_job = job
+
+    def _wifi_work(self, work, req, job):
+        try:
+            job["message"], job["state"] = work(req, job) or "", "done"
+        except WiFiError as e:
+            job["message"], job["state"] = str(e), "failed"
+        except Exception as e:  # shown on the dashboard rather than lost with the thread
+            job["message"], job["state"] = f"Something went wrong: {type(e).__name__}: {e}", "failed"
+        finally:
+            job["at"] = _now_iso()
+            self.wifi_busy = False
+            self.sync_soon = True
+        if job["action"] != "scan" or job["state"] == "failed":
+            log(f"Wi-Fi: {job['message']}")
+
+    def _wifi_scan(self, req, job):
+        networks = self.wifi.scan()
+        self.wifi_scan = {"id": req["id"], "at": _now_iso(), "networks": networks}
+        return f"Found {len(networks)} network{'' if len(networks) == 1 else 's'}."
+
+    def _wifi_connect(self, req, job):
+        def before():  # let the dashboard know first: the TV may be out of touch for a minute
+            job["state"] = "switching"
+            self._wait_for_sync(12)
+
+        def reached_hub():
+            job["state"] = "checking"
+            self.next_hunt = 0.0  # the hub may have another address from this network
+            return self._wait_for_sync(WIFI_CHECK)
+
+        return self.wifi.connect(req["ssid"], req.get("password"), bool(req.get("hidden")), before, reached_hub)
+
+    def _wifi_forget(self, req, job):
+        return self.wifi.forget(req["uuid"])
+
+    def _wait_for_sync(self, seconds):
+        """True once a check-in that started after now reaches the hub; False after seconds."""
+        start = time.monotonic()
+        self.sync_soon = True
+        while time.monotonic() - start < seconds:
+            if self.synced_at > start:
+                return True
+            time.sleep(0.25)
+        return False
+
+    def _wifi_recover(self):
+        self.wifi_busy = True
+        try:
+            message = self.wifi.recover()
+        except Exception as e:
+            message = f"Couldn't undo a Wi-Fi switch that was cut short: {e}"
+        finally:
+            self.wifi_busy = False
+        if message:
+            self.wifi_job = {"id": "", "action": "connect", "ssid": None, "state": "failed", "message": message,
+                             "at": _now_iso()}
+            log(f"Wi-Fi: {message}")
+
+    def _wifi_status(self):
+        st = self.wifi.state()
+        scan, job = self.wifi_scan, self.wifi_job
+        return {"can": st["can"], "why": st["why"], "ssid": st["ssid"], "signal": st["signal"],
+                "active": st["uuid"], "done": self.wifi_done,
+                "saved": [{"uuid": p["uuid"], "ssid": p["ssid"], "name": p["name"]} for p in st["saved"]],
+                "scan": scan if scan and _age(scan["at"]) < WIFI_KEEP else None,
+                "job": dict(job) if job and (self.wifi_busy or _age(job["at"]) < WIFI_KEEP) else None}
 
     # --- updates (see "updates" further down for how they work)
 
@@ -1286,6 +1795,7 @@ class Player:
             log(f"can't save {self.update_path}: {e}")
 
     def _show_update(self, title, lines, colour, note=""):
+        self._end_video()
         self.picture = None  # draw the pictures again afterwards
         try:
             show_log(title, lines, colour, note)
@@ -1337,6 +1847,7 @@ class Player:
 
     def _restart_self(self):
         """Start again as the newly installed program, in the same process (the service carries on)."""
+        self._end_video()
         sys.stdout.flush()
         os.execv(sys.executable, [sys.executable, os.path.join(_lib(), "tvctl.py"), "player"])
 
@@ -1346,30 +1857,56 @@ class Player:
         log(self.restart_error)
 
     def _download(self, config):
-        wanted = {p["id"] for s in config.get("sets", {}).values() for p in s.get("pictures", [])
-                  if ID_RE.fullmatch(p.get("id", ""))}
-        for pid in sorted(wanted):
-            path = os.path.join(self.images, pid + ".jpg")
-            if not os.path.exists(path):
-                data = self._call({"op": "picture", "id": pid})
+        """Pictures now (they're small); videos are left to _fetch_videos, a piece at a time."""
+        items = [p for s in config.get("sets", {}).values() for p in s.get("pictures", [])
+                 if ID_RE.fullmatch(p.get("id", ""))]
+        wanted = {p["id"] for p in items}
+        for p in items:
+            path = os.path.join(self.images, p["id"] + ".jpg")
+            if p.get("kind") != "video" and not os.path.exists(path):
+                data = self._call({"op": "picture", "id": p["id"]})
                 with open(path + ".part", "wb") as f:
                     f.write(data)
                 os.replace(path + ".part", path)
+        videos = [p for p in items if p.get("kind") == "video"]
+        self.fetch = [p for p in videos if type(p.get("size")) is int and isinstance(p.get("sha256"), str)
+                      and not os.path.exists(os.path.join(self.images, p["id"] + ".mp4"))]
+        if self.fetching and self.fetching["id"] not in {p["id"] for p in self.fetch}:
+            self.fetching = None
+        if videos:
+            self._get_player()
+        now = time.monotonic()
         for fname in os.listdir(self.images):
-            if fname.split(".")[0] not in wanted:
+            fid = fname.split(".")[0]
+            if fid in wanted:
+                self.unwanted.pop(fid, None)
+            elif ".mp4" not in fname:
                 os.remove(os.path.join(self.images, fname))
+            elif now - self.unwanted.setdefault(fid, now) > 86400:
+                # A video is big: kept a day in case it comes back (Turn off now, then Turn on now).
+                os.remove(os.path.join(self.images, fname))
+
+    def _drop_unwanted_videos(self):
+        """Make room: delete the videos kept in case they come back."""
+        for fname in os.listdir(self.images):
+            if fname.split(".")[0] in self.unwanted:
+                _remove(os.path.join(self.images, fname))
+        self.unwanted.clear()
 
     def status(self):
         power, sets, mode, until, _ = self.wanted
         if self.restart_error and time.monotonic() > self.restart_error_until:
             self.restart_error = ""
-        problem = self.restart_error or self.cec_error or self.screen_error
+        problem = self.restart_error or self.cec_error or self.screen_error or self._video_problem()
+        f = self.fetching
         return {"tv": self.tv, "wanted": power, "mode": mode, "sets": sets,
                 "until": until.isoformat(timespec="minutes") if until else None,
                 "picture": self.picture if self.picture not in (None, "blank") else None,
                 "problem": problem, "skew": self.skew, "clock": _now_iso(), "version": VERSION,
                 "started": self.started, "done_command": self.done_command, "system": self.system(),
-                "can_update": True, "previous": self.previous, "update": _update_summary(self.update_state)}
+                "can_update": True, "previous": self.previous, "update": _update_summary(self.update_state),
+                "can_video": True, "video_player": self._player_status(), "wifi": self._wifi_status(),
+                "download": {"id": f["id"], "name": f["name"], "done": f["done"], "total": f["total"]} if f else None}
 
     # --- deciding and doing
 
@@ -1387,14 +1924,19 @@ class Player:
         return ("on" if active else "off"), sets, "schedule", next_change(schedule, now), None
 
     def _playlist(self, set_ids, today):
-        items = []
+        """(id, seconds, entry) for what to show now, in order. A video's seconds are None: it plays to its end."""
+        items, mono = [], time.monotonic()
         for sid in set_ids:
             s = self.config.get("sets", {}).get(sid)
             for p in (s or {}).get("pictures", []):
                 if p.get("start") and today < p["start"] or p.get("end") and today > p["end"]:
                     continue
-                if os.path.exists(os.path.join(self.images, p["id"] + ".jpg")):
-                    items.append((p["id"], s.get("seconds", 10)))
+                if p.get("kind") == "video":
+                    if os.path.exists(os.path.join(self.images, p["id"] + ".mp4")) and self._video_player() \
+                            and self.skip_video.get(p["id"], 0) <= mono:
+                        items.append((p["id"], None, p))
+                elif os.path.exists(os.path.join(self.images, p["id"] + ".jpg")):
+                    items.append((p["id"], s.get("seconds", 10), p))
         return items
 
     def step(self):
@@ -1429,20 +1971,185 @@ class Player:
 
     def _draw(self, power, sets, now, mono):
         items = self._playlist(sets, now.date().isoformat()) if power == "on" else []
+        ids = [pid for pid, _, _ in items]
+        if self.video:
+            v = self.video
+            if v["proc"].poll() is None and v["id"] in ids and mono < v["until"]:
+                return  # still playing
+            self._end_video()  # it ended, or isn't wanted any more
+            self.next_slide = 0.0
         if not items:
             if self.picture != "blank":
                 blank_screen()
                 self.picture = "blank"
             return
-        ids = [pid for pid, _ in items]
         if self.picture in ids and mono < self.next_slide:
             return
         i = (ids.index(self.picture) + 1) % len(ids) if self.picture in ids else 0
-        pid, seconds = items[i]
+        pid, seconds, p = items[i]
+        if seconds is None:
+            self.picture = pid
+            return self._play_video(p)
         if pid != self.picture:
             self.picture = pid  # set first, so a broken picture gets skipped next time
             show_picture(os.path.join(self.images, pid + ".jpg"))
         self.next_slide = mono + seconds
+
+    # --- videos
+
+    def _mpv(self):
+        if time.monotonic() - self._mpv_at > 30:
+            self._mpv_path, self._mpv_at = shutil.which("mpv"), time.monotonic()
+        return self._mpv_path
+
+    def _video_player(self):
+        return bool(self.video_cmd or self._mpv())
+
+    def _player_status(self):
+        if self._video_player():
+            return "ready"
+        return "installing" if self.player_state == "installing" else "missing"
+
+    def _video_problem(self):
+        videos = any(p.get("kind") == "video" for s in self.config.get("sets", {}).values()
+                     for p in s.get("pictures", []))
+        if videos and not self._video_player() and self.player_state != "installing":
+            why = self.player_state[len("failed: "):] if self.player_state.startswith("failed") else ""
+            return ("can't play videos: " + (f"installing the video player (mpv) failed ({why}). " if why else
+                    "the video player (mpv) isn't installed. ") + "Run  sudo apt install mpv  on the Pi")
+        return self.video_error or self.fetch_error
+
+    def _get_player(self):
+        """Videos need mpv: install it the first time there's a video to play (setup.sh does too)."""
+        if self._video_player() or self.player_state == "installing" or time.monotonic() < self.install_retry:
+            return
+        if not self.auto_install or os.name != "posix" or not shutil.which("apt-get") or os.geteuid() != 0:
+            return
+        self.player_state = "installing"
+        threading.Thread(target=self._install_player, daemon=True).start()
+
+    def _install_player(self):
+        log("installing mpv, to play videos")
+        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+        try:
+            for args in (["apt-get", "update", "-qq"],
+                         ["apt-get", "install", "-y", "-qq", "--no-install-recommends", "mpv"]):
+                r = subprocess.run(args, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1800)
+                if r.returncode:
+                    raise RuntimeError(_tail(r.stderr or r.stdout, 1) or f"{args[1]} failed")
+            self._mpv_at = -1e9
+            self.player_state = ""
+            log("mpv installed: videos can play")
+        except Exception as e:
+            self.player_state = f"failed: {e}"
+            self.install_retry = time.monotonic() + 6 * 3600
+            log(f"couldn't install mpv: {e}")
+
+    def _play_video(self, p):
+        path = os.path.join(self.images, p["id"] + ".mp4")
+        cmd = self.video_cmd + [path] if self.video_cmd else \
+            _mpv_args(self._mpv(), path, p.get("sound"), self.audio_device)
+        try:
+            blank_screen()  # what shows while the player starts, and once it's done
+        except Exception:
+            pass
+        out = tempfile.TemporaryFile()
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=out)
+        except OSError as e:
+            out.close()
+            return self._video_failed(p, e.strerror or str(e))
+        length, mono = p.get("seconds") or 0, time.monotonic()
+        self.video = {"id": p["id"], "name": p.get("name") or "a video", "proc": proc, "log": out,
+                      "until": mono + (length + 60 if length else 6 * 3600)}  # in case the player hangs
+        log(f"playing the video “{self.video['name']}”")
+
+    def _end_video(self):
+        """Stop the video (if it's still playing), and see how it went."""
+        v, self.video = self.video, None
+        if not v:
+            return
+        proc, stopped = v["proc"], v["proc"].poll() is None
+        if stopped:
+            proc.terminate()
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        v["log"].seek(0)
+        said = _tail(v["log"].read().decode("utf-8", "replace"), 2)
+        v["log"].close()
+        if not stopped and proc.returncode:
+            self._video_failed(v, said or f"the player stopped with exit code {proc.returncode}")
+        elif not stopped:
+            self.video_error = ""
+
+    def _video_failed(self, v, why):
+        self.video_error = f"couldn't play the video “{v.get('name') or 'a video'}”: {why}"
+        self.skip_video[v["id"]] = time.monotonic() + 600  # the others carry on meanwhile
+        log(self.video_error)
+
+    def _fetch_videos(self, budget):
+        """Download videos for up to `budget` seconds, so the slideshow and check-ins carry on
+        meanwhile. Each one is checked against its SHA-256 before it plays. True if there's more."""
+        mono = time.monotonic()
+        if not self.fetch or mono < self.fetch_retry:
+            return False
+        v, f = self.fetch[0], self.fetching
+        path = os.path.join(self.images, v["id"] + ".mp4")
+        part = path + ".part"
+        try:
+            if not f or f["id"] != v["id"]:
+                h, done = hashlib.sha256(), 0
+                if os.path.exists(part):  # carry on where it stopped (a restart, a lost connection)
+                    with open(part, "rb") as pf:
+                        for block in iter(lambda: pf.read(1024 * 1024), b""):
+                            h.update(block)
+                            done += len(block)
+                if done > v["size"]:
+                    os.remove(part)
+                    h, done = hashlib.sha256(), 0
+                if shutil.disk_usage(self.images).free < v["size"] - done + 300 * 1024 * 1024:
+                    self._drop_unwanted_videos()
+                if shutil.disk_usage(self.images).free < v["size"] - done + 300 * 1024 * 1024:
+                    self.fetch_error = f"there isn't room on the SD card for the video “{v.get('name')}”"
+                    self.fetch_retry = mono + 600
+                    return False
+                f = self.fetching = {"id": v["id"], "name": v.get("name") or "a video", "done": done,
+                                     "total": v["size"], "hash": h}
+            with open(part, "ab") as out:
+                while f["done"] < f["total"] and time.monotonic() - mono < budget:
+                    data = self._call({"op": "video-part", "id": f["id"], "offset": f["done"]})
+                    if not data:
+                        raise ValueError("the hub sent an empty piece")
+                    data = data[:f["total"] - f["done"]]
+                    out.write(data)
+                    f["hash"].update(data)
+                    f["done"] += len(data)
+            if f["done"] < f["total"]:
+                return True
+            self.fetching = None
+            if f["hash"].hexdigest() != v["sha256"]:
+                os.remove(part)
+                bad = self.fetch_bad[v["id"]] = self.fetch_bad.get(v["id"], 0) + 1
+                self.fetch_error = f"the video “{f['name']}” didn't arrive intact; downloading it again"
+                if bad >= 3:
+                    self.fetch_error = f"the video “{f['name']}” didn't arrive intact 3 times; trying again later"
+                    self.fetch_retry = mono + 1800
+                log(self.fetch_error)
+                return True
+            os.replace(part, path)
+            self.fetch.pop(0)
+            self.fetch_error = ""
+            log(f"downloaded the video “{f['name']}”")
+            return bool(self.fetch)
+        except (OSError, ValueError, LinkError, NotLinked) as e:
+            self.fetch_retry = time.monotonic() + 15  # the next check-in says what's wrong with the link
+            if not isinstance(e, (urllib.error.URLError, LinkError, NotLinked)):
+                self.fetch_error = f"couldn't save the video “{v.get('name')}”: {e}"
+                log(self.fetch_error)
+            return False
 
     # --- running
 
@@ -1506,21 +2213,26 @@ class Player:
         if not self.link:
             log("not linked yet: waiting for the hub's Link request")
         self.start_background()
+        threading.Thread(target=self._wifi_recover, daemon=True).start()
         next_sync = 0.0
         try:
             while True:
+                more = False
                 if self.link:
-                    if time.monotonic() >= next_sync:
+                    if time.monotonic() >= next_sync or self.sync_soon:
+                        self.sync_soon = False
                         changed = self.sync()
                         # After a change, report back right away so the dashboard catches up.
                         next_sync = time.monotonic() + (1 if changed else SYNC_SECONDS)
                     if self.link:
                         self.step()
+                        more = self._fetch_videos(2.0)
                 else:
                     self.waiting_step()
                     next_sync = 0.0
-                time.sleep(1)
+                time.sleep(0.2 if more else 1)
         finally:
+            self._end_video()
             _console_mode(graphics=False)
 
     def check(self):
@@ -1691,8 +2403,9 @@ class Hub:
         self.name = os.environ.get("TV_HUB_NAME") or socket.gethostname().split(".")[0]
         self.pictures_dir = os.path.join(data_dir, "pictures")
         self.thumbs_dir = os.path.join(data_dir, "thumbs")
-        os.makedirs(self.pictures_dir, exist_ok=True)
-        os.makedirs(self.thumbs_dir, exist_ok=True)
+        self.incoming_dir = os.path.join(data_dir, "incoming")  # uploads arriving, videos to convert
+        for folder in (self.pictures_dir, self.thumbs_dir, self.incoming_dir):
+            os.makedirs(folder, exist_ok=True)
         self.path = os.path.join(data_dir, "hub.json")
         self.data = _read_json(self.path, None) or {"sets": {}, "displays": {}}
         self.data.setdefault("pairings", {})  # Pi id -> {"pub", "display", "hostname", "linked"}
@@ -1703,6 +2416,8 @@ class Hub:
         self.lock = threading.RLock()
         self.status = {}    # display name -> {"seen", "ip", "status"}; memory only
         self.restarts = {}  # display name -> {"id", "before", "at", "done"}; memory only
+        # display name -> a Wi-Fi request for its Pi, until the Pi has it. Memory only: it can hold a password.
+        self.wifi_requests = {}
         self.sessions = {}  # session id -> encrypted session with a Pi; memory only
         self.nearby = {}    # Pi id -> a Pi announcing it wants linking; memory only
         self.linking = {}   # Pi id -> a link in progress (code on its TV); memory only
@@ -1711,6 +2426,12 @@ class Hub:
         self.data_dir = data_dir
         self.own = None       # this hub's own program, which the Pis get when they update
         self.lib = HERE       # where the hub's program is installed: what its updates replace
+        self.uploads = {}     # upload id -> a big file arriving in pieces; memory only
+        self.jobs = queue.Queue()  # videos waiting for ffmpeg
+        self.worker = None    # the thread that converts them, one at a time
+        self.converting = None  # (video id, ffmpeg) while one converts
+        self.progress = {}    # video id -> percent converted; memory only
+        self.media, self.media_at = None, 0.0
         secret_path = os.path.join(data_dir, "secret")
         if not os.path.exists(secret_path):
             with open(secret_path, "w") as f:
@@ -1747,12 +2468,16 @@ class Hub:
     def thumb_path(self, pid):
         return os.path.join(self.thumbs_dir, pid + ".jpg")
 
+    def video_path(self, pid):
+        return os.path.join(self.pictures_dir, pid + ".mp4")
+
+    def incoming_path(self, pid):
+        return os.path.join(self.incoming_dir, pid + ".video")  # as uploaded, until it's converted
+
     def _remove_files(self, pid):
-        for path in (self.picture_path(pid), self.thumb_path(pid)):
-            try:
-                os.remove(path)
-            except FileNotFoundError:
-                pass
+        for path in (self.picture_path(pid), self.thumb_path(pid), self.video_path(pid),
+                     self.video_path(pid) + ".new", self.incoming_path(pid)):
+            _remove(path)
 
     # --- where Pis can reach the hub
 
@@ -1989,6 +2714,14 @@ class Hub:
                     return s["channel"].seal(n, f.read())
             except FileNotFoundError:
                 raise Problem(404, "no such picture")
+        elif what == "video-part" and ID_RE.fullmatch(str(op.get("id"))) and type(op.get("offset")) is int \
+                and op["offset"] >= 0:
+            try:
+                with open(self.video_path(op["id"]), "rb") as f:
+                    f.seek(op["offset"])
+                    return s["channel"].seal(n, f.read(VIDEO_CHUNK))
+            except FileNotFoundError:
+                raise Problem(404, "no such video")
         elif what == "ping":
             with self.lock:
                 answer = {"ok": True, "label": self.data["displays"].get(pairing["display"], {}).get("label")}
@@ -2021,12 +2754,12 @@ class Hub:
             self.status[name] = {"seen": time.time(), "ip": ip, "status": status}
             d = displays[name]
             ids = [s for b in d["schedule"] for s in b["sets"]] + ((d.get("override") or {}).get("sets") or [])
-            sets = {}
+            sets, can_video = {}, bool(status.get("can_video"))
             for sid in _unique(ids):
                 s = self.data["sets"].get(sid)
                 if s:
                     sets[sid] = {"name": s["name"], "seconds": s["seconds"], "pictures": [
-                        {"id": p["id"], "start": p["start"], "end": p["end"]} for p in s["pictures"]]}
+                        item for item in (_for_pi(p, can_video) for p in s["pictures"]) if item]}
             reply = {"display": {"label": d["label"], "schedule": d["schedule"],
                                  "override": d.get("override")},
                      "sets": sets, "server_time": _now_iso(), "hub_urls": urls}
@@ -2039,6 +2772,12 @@ class Hub:
                 del self.pi_updates[name]  # it has it (or never came for it)
             elif u and "command" not in reply:
                 reply["command"] = {k: v for k, v in u.items() if k != "at"}
+            w = self.wifi_requests.get(name)
+            wifi = status.get("wifi") if isinstance(status.get("wifi"), dict) else {}
+            if w and (wifi.get("done") == w["id"] or time.time() - w["at"] > WIFI_SEND):
+                del self.wifi_requests[name]  # it has it (or never came for it)
+            elif w:
+                reply["wifi"] = {k: v for k, v in w.items() if k != "at"}
             return reply
 
     # --- restarting a Pi from the dashboard
@@ -2085,6 +2824,47 @@ class Hub:
         return {"id": r["id"], "phase": phase,
                 "at": datetime.fromtimestamp(r["at"]).astimezone().isoformat(timespec="seconds")}
 
+    # --- a Pi's Wi-Fi, from its Settings on the dashboard (the Pi does the work: see "Wi-Fi")
+
+    def request_wifi(self, name, body):
+        """Look for networks, join one or forget one. Goes to the Pi with its next check-in, over the
+        encrypted link. A password stays in memory, only until the Pi has it, and isn't logged."""
+        action = body.get("action")
+        with self.lock:
+            self._display(name)
+            st = self.status.get(name) or {}
+            if not (st.get("seen") and time.time() - st["seen"] < ONLINE_SECONDS):
+                raise Problem(409, "That Pi is offline, so it can't get the message.")
+            wifi = (st.get("status") or {}).get("wifi")
+            if not isinstance(wifi, dict):
+                raise Problem(409, "That Pi has an older version that can't change its Wi-Fi from here. Update it first.")
+            if not wifi.get("can"):
+                raise Problem(409, str(wifi.get("why") or "That Pi can't change its Wi-Fi from here."))
+            job = wifi.get("job") if isinstance(wifi.get("job"), dict) else {}
+            if job.get("state") in ("working", "switching", "checking"):
+                raise Problem(409, "It's still busy with the last Wi-Fi change. Try again in a minute.")
+            req = {"action": action}
+            if action == "connect":
+                ssid, password = body.get("ssid"), body.get("password") or None
+                if not _wifi_name_ok(ssid):
+                    raise Problem(400, "Type the network's name (up to 32 characters).")
+                if password is not None and not _wifi_password_ok(password):
+                    raise Problem(400, "A Wi-Fi password is 8 to 63 characters: letters, numbers, spaces and "
+                                       "the symbols on a keyboard.")
+                req.update(ssid=ssid, password=password, hidden=bool(body.get("hidden")))
+            elif action == "forget":
+                if not UUID_RE.fullmatch(str(body.get("uuid"))):
+                    raise Problem(400, "Which network? (a saved network's id was expected)")
+                req["uuid"] = body["uuid"]
+            elif action != "scan":
+                raise Problem(400, "unknown Wi-Fi action")
+            req.update(id=secrets.token_hex(4), at=time.time())
+            self.wifi_requests[name] = req
+        what = {"scan": "look for Wi-Fi networks", "forget": "forget a saved Wi-Fi network",
+                "connect": f"join the Wi-Fi network '{req.get('ssid')}'"}[action]
+        log(f"asked {name} to {what}")
+        return {"ok": True, "id": req["id"]}
+
     # --- what the dashboard sees
 
     def state(self):
@@ -2103,6 +2883,8 @@ class Hub:
                     "status": st.get("status") or {},
                     "restart": {"phase": restart["phase"], "at": restart["at"]} if restart else None,
                     "update_sent": (self.pi_updates.get(name) or {}).get("action"),
+                    "wifi_sent": {k: v for k, v in self.wifi_requests[name].items() if k in ("id", "action", "ssid")}
+                    if name in self.wifi_requests and now - self.wifi_requests[name]["at"] < WIFI_SEND else None,
                     "linked": d.get("pi") in self.data["pairings"],
                     "connecting": not seen and _age(self.data["pairings"].get(d.get("pi"), {}).get("linked")) < 120})
             for pid in [p for p, lk in self.linking.items() if now - lk["at"] > CODE_SECONDS]:
@@ -2111,10 +2893,12 @@ class Hub:
                        "linking": pid in self.linking, "relink": pid in self.data["pairings"]}
                       for pid, n in sorted(self.nearby.items(), key=lambda kv: kv[1]["name"])
                       if not n["linked"] and (now - n["seen"] < n["keep"] or pid in self.linking)]
-            sets = [{"id": sid, **s} for sid, s in self.data["sets"].items()]
+            sets = [{"id": sid, **s, "pictures": [dict(p, progress=self.progress[p["id"]]) if p["id"] in self.progress
+                                                  else p for p in s["pictures"]]}
+                    for sid, s in self.data["sets"].items()]
             return {"displays": displays, "sets": sets, "nearby": nearby, "now": _now_iso(),
                     "version": VERSION, "hub": {"name": self.name, "id": self.identity.id},
-                    "updates": self._updates_state()}
+                    "updates": self._updates_state(), "media": self._media_state()}
 
     # --- updates (see "updates" further down for how they work)
 
@@ -2314,6 +3098,7 @@ class Hub:
                 if d.get("override"):
                     d["override"]["sets"] = [x for x in d["override"]["sets"] if x != sid]
             self.save()
+            self._stop_converting({p["id"] for p in s["pictures"]})
         for p in s["pictures"]:
             self._remove_files(p["id"])
         return {"ok": True}
@@ -2361,6 +3146,8 @@ class Hub:
             _check_dates(start, end)
             if "name" in body:
                 p["name"] = _clean_text(body["name"], "a name for the picture")
+            if "sound" in body and p.get("kind") == "video":
+                p["sound"] = bool(body["sound"])
             p["start"], p["end"] = start, end
             target = body.get("set")
             if target and target in self.data["sets"] and self.data["sets"][target] is not s:
@@ -2374,8 +3161,332 @@ class Hub:
             s, p = self._find_picture(pid)
             s["pictures"].remove(p)
             self.save()
+            self._stop_converting({pid})
         self._remove_files(pid)
         return {"ok": True}
+
+    # --- videos (see "videos" further down for how they're converted and played)
+
+    def _media_state(self):
+        now = time.time()
+        if now - self.media_at > 30:
+            ok = bool(_ffmpeg(self.data_dir) and _ffmpeg(self.data_dir, "ffprobe"))
+            self.media, self.media_at = {"ffmpeg": ok, "note": "" if ok else self._no_ffmpeg()}, now
+        return self.media
+
+    def _no_ffmpeg(self):
+        if os.name == "nt":
+            return ("Videos need ffmpeg on the hub: download it from https://ffmpeg.org/download.html and put "
+                    f"ffmpeg.exe and ffprobe.exe (and any .dll files next to them) in {os.path.join(self.data_dir, 'ffmpeg')}")
+        return "Videos need ffmpeg on the hub. On the hub, run  apt install ffmpeg  as root (or  sudo bash setup-hub.sh  again)"
+
+    def start_upload(self, body):
+        """A video or a set to import, which then comes in pieces (upload_part) and ends with finish_upload."""
+        kind, size = body.get("kind"), body.get("size")
+        if kind not in ("video", "import") or type(size) is not int:
+            raise Problem(400, "bad upload")
+        limit = MAX_VIDEO if kind == "video" else MAX_IMPORT
+        if size <= 0:
+            raise Problem(400, "That file is empty.")
+        if size > limit:
+            raise Problem(413, f"That's too big (the limit is {_size(limit)}).")
+        if kind == "video":
+            with self.lock:
+                self._set(str(body.get("set")))
+            self.media_at = 0.0  # look again: ffmpeg may have just been installed
+            if not self._media_state()["ffmpeg"]:
+                raise Problem(409, self._no_ffmpeg() + ".")
+        need, free = size * 2 + 500 * 1024 * 1024, shutil.disk_usage(self.incoming_dir).free
+        if free < need:
+            raise Problem(507, f"The hub doesn't have room for that: it has {_size(free)} free and needs about {_size(need)}.")
+        now = time.time()
+        with self.lock:
+            for uid in [u for u, v in self.uploads.items() if now - v["at"] > 6 * 3600]:  # abandoned
+                _remove(self.uploads.pop(uid)["path"])
+            uid = secrets.token_hex(8)
+            path = os.path.join(self.incoming_dir, uid + ".part")
+            open(path, "wb").close()
+            self.uploads[uid] = {"kind": kind, "size": size, "path": path, "received": 0, "at": now,
+                                 "lock": threading.Lock()}
+        return {"id": uid, "chunk": UPLOAD_CHUNK}
+
+    def _upload(self, uid):
+        with self.lock:
+            u = self.uploads.get(uid)
+        if not u:
+            raise Problem(404, "That upload is gone (did the hub restart?). Try again.")
+        return u
+
+    def upload_part(self, uid, offset, data):
+        u = self._upload(uid)
+        with u["lock"]:
+            if offset != u["received"]:
+                raise Problem(409, "That piece of the upload came out of order.", received=u["received"])
+            if u["received"] + len(data) > u["size"]:
+                raise Problem(400, "That's more than the upload's size.")
+            with open(u["path"], "ab") as f:
+                f.write(data)
+            u["received"] += len(data)
+            u["at"] = time.time()
+        return {"received": u["received"]}
+
+    def cancel_upload(self, uid):
+        with self.lock:
+            u = self.uploads.pop(uid, None)
+        if u:
+            with u["lock"]:
+                _remove(u["path"])
+        return {"ok": True}
+
+    def finish_upload(self, uid, body):
+        u = self._upload(uid)
+        with u["lock"]:
+            if u["received"] != u["size"]:
+                raise Problem(409, "The upload isn't complete.", received=u["received"])
+            with self.lock:
+                self.uploads.pop(uid, None)
+        try:
+            return self._add_video(u["path"], body) if u["kind"] == "video" else self.import_set(u["path"])
+        finally:
+            _remove(u["path"])
+
+    def _add_video(self, path, body):
+        name = _clean_text(body.get("name", ""), "", default="Video")
+        start, end = _clean_date(body.get("start", "")), _clean_date(body.get("end", ""))
+        _check_dates(start, end)
+        pid = secrets.token_hex(6)
+        with self.lock:
+            s = self._set(str(body.get("set")))
+            os.replace(path, self.incoming_path(pid))
+            s["pictures"].append({"id": pid, "name": name, "start": start, "end": end, "added": _now_iso(),
+                                  "kind": "video", "sound": False, "status": "converting"})
+            self.save()
+        self._queue(pid)
+        return {"id": pid}
+
+    def start_media(self):
+        """When the hub starts: clear uploads it was in the middle of, and finish converting."""
+        for fname in os.listdir(self.incoming_dir):
+            if fname.endswith(".part"):
+                _remove(os.path.join(self.incoming_dir, fname))
+        todo = []
+        with self.lock:
+            for s in self.data["sets"].values():
+                for p in s["pictures"]:
+                    if p.get("kind") == "video" and p.get("status") == "converting":
+                        if os.path.exists(self.incoming_path(p["id"])):
+                            todo.append(p["id"])
+                        else:
+                            p.update(status="failed", error="The hub stopped before it finished. Upload it again.")
+            self.save()
+        for pid in todo:
+            self._queue(pid)
+
+    def _queue(self, pid):
+        with self.lock:
+            if not self.worker:
+                self.worker = threading.Thread(target=self._convert_loop, daemon=True)
+                self.worker.start()
+        self.jobs.put(pid)
+
+    def _convert_loop(self):
+        while True:
+            pid = self.jobs.get()
+            try:
+                self._convert(pid)
+            except Exception as e:
+                self._video_failed(pid, f"Something went wrong converting it: {e}")
+            finally:
+                self.progress.pop(pid, None)
+                with self.lock:
+                    self.converting = None
+
+    def _stop_converting(self, ids):
+        """A video being converted was deleted: stop ffmpeg (call with the lock held)."""
+        if self.converting and self.converting[0] in ids:
+            try:
+                self.converting[1].kill()
+            except OSError:
+                pass
+
+    def _video(self, pid):
+        """A video's entry in its set, or None if it was deleted."""
+        try:
+            return self._find_picture(pid)[1]
+        except Problem:
+            return None
+
+    def _video_failed(self, pid, why):
+        with self.lock:
+            p = self._video(pid)
+            if p:
+                p.update(status="failed", error=why)
+                self.save()
+        for path in (self.incoming_path(pid), self.video_path(pid) + ".new"):
+            _remove(path)
+        log(f"video {pid}: {why}")
+
+    def _convert(self, pid):
+        src, out = self.incoming_path(pid), self.video_path(pid) + ".new"
+        with self.lock:
+            if not self._video(pid):
+                return _remove(src)
+        ffmpeg, ffprobe = _ffmpeg(self.data_dir), _ffmpeg(self.data_dir, "ffprobe")
+        if not (ffmpeg and ffprobe):
+            return self._video_failed(pid, self._no_ffmpeg() + ".")
+        try:
+            probe = _probe(ffprobe, src)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return self._video_failed(pid, "The hub can't read that file as a video.")
+        if not probe["video"]:
+            return self._video_failed(pid, "There's no video in that file.")
+        self.progress[pid] = 0
+        with tempfile.TemporaryFile() as errors:
+            proc = subprocess.Popen(_convert_args(ffmpeg, src, out, probe), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=errors)
+            with self.lock:
+                self.converting = (pid, proc)
+                self._stop_converting(set() if self._video(pid) else {pid})
+            for line in proc.stdout:  # -progress: out_time_us=... as it goes
+                m = re.match(rb"out_time_(?:us|ms)=(\d+)", line)
+                if m and probe["duration"] > 0:
+                    self.progress[pid] = max(0, min(99, int(int(m.group(1)) / 1e4 / probe["duration"])))
+            proc.wait()
+            errors.seek(0)
+            why = _tail(errors.read().decode("utf-8", "replace"), 2)
+        with self.lock:
+            self.converting = None
+            deleted = not self._video(pid)
+        if deleted:
+            return self._remove_files(pid)
+        if proc.returncode:
+            return self._video_failed(pid, f"ffmpeg couldn't convert it: {why or f'exit code {proc.returncode}'}")
+        try:
+            done = _probe(ffprobe, out)
+            _stills(ffmpeg, out, self.picture_path(pid), self.thumb_path(pid), done["duration"])
+            size, digest = _file_hash(out)
+            os.replace(out, self.video_path(pid))
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            return self._video_failed(pid, f"The converted video didn't check out: {e}")
+        _remove(src)
+        with self.lock:
+            p = self._video(pid)
+            if p:
+                p.update(status="ready", seconds=round(done["duration"], 2), size=size, sha256=digest)
+                p.pop("error", None)
+                self.save()
+        if not p:
+            return self._remove_files(pid)
+        log(f"video {pid} ready: {done['duration']:.0f} s, {_size(size)}")
+
+    # --- exporting and importing sets
+
+    def export_set(self, sid):
+        """What a set's ZIP holds: (its file name, set.json, [(name in the ZIP, file on disk)])."""
+        with self.lock:
+            s = json.loads(json.dumps(self._set(sid)))  # a copy, to read without the lock
+        items, files = [], []
+        for p in s["pictures"]:
+            video = p.get("kind") == "video"
+            src = self.video_path(p["id"]) if video else self.picture_path(p["id"])
+            if video and p.get("status") != "ready" or not os.path.exists(src):
+                continue  # still converting, or failed
+            base = f"{len(items) + 1:03d} {_file_name(p['name'], 'Video' if video else 'Picture')}"
+            item = {"kind": "video" if video else "picture", "name": p["name"], "start": p["start"],
+                    "end": p["end"], "file": base + (".mp4" if video else ".jpg")}
+            files.append((item["file"], src))
+            if os.path.exists(self.thumb_path(p["id"])):
+                item["thumb"] = f"thumbnails/{base}.jpg"
+                files.append((item["thumb"], self.thumb_path(p["id"])))
+            if video:
+                item.update(sound=bool(p.get("sound")), seconds=p.get("seconds"))
+            items.append(item)
+        meta = {"lobbytv": "set", "format": 1, "name": s["name"], "seconds": s["seconds"], "items": items,
+                "exported": _now_iso(), "from": f"tvctl {VERSION}"}
+        return _file_name(s["name"], "Picture set"), json.dumps(meta, indent=1, ensure_ascii=False).encode(), files
+
+    def import_set(self, path):
+        """A set from an exported ZIP, as a new set: pictures and videos, their order, dates and sound."""
+        try:
+            z = zipfile.ZipFile(path)
+        except (zipfile.BadZipFile, OSError):
+            raise Problem(400, "That isn't a ZIP file.")
+        added, convert = [], []
+        try:
+            with z:
+                meta = _set_json(z)
+                entries = [it for it in meta["items"] if isinstance(it, dict)][:2000]
+                ffmpeg, ffprobe = _ffmpeg(self.data_dir), _ffmpeg(self.data_dir, "ffprobe")
+                if any(it.get("kind") == "video" for it in entries) and not (ffmpeg and ffprobe):
+                    raise Problem(409, "This set has videos. " + self._no_ffmpeg() + ", then import it again.")
+                need = sum(i.file_size for i in z.infolist()) + 500 * 1024 * 1024
+                if shutil.disk_usage(self.pictures_dir).free < need:
+                    raise Problem(507, f"The hub doesn't have room for this set (it needs about {_size(need)}).")
+                for it in entries:
+                    video = it.get("kind") == "video"
+                    try:
+                        start, end = _clean_date(it.get("start")), _clean_date(it.get("end"))
+                        _check_dates(start, end)
+                    except Problem:
+                        start = end = ""
+                    pid = secrets.token_hex(6)
+                    item = {"id": pid, "name": _clean_text(it.get("name"), "", default="Video" if video else "Picture"),
+                            "start": start, "end": end, "added": _now_iso()}
+                    added.append(item)  # first, so its files get cleaned up if anything goes wrong
+                    member, label = _zip_member(z, it.get("file")), str(it.get("file"))
+                    thumb = _zip_member(z, it.get("thumb"), needed=False)
+                    thumb = z.read(thumb) if thumb and thumb.file_size < 5 * 1024 * 1024 else b""
+                    if not video:
+                        if member.file_size > MAX_UPLOAD:
+                            raise Problem(400, f"“{label}” is too big for a picture.")
+                        data = z.read(member)
+                        if not data.startswith(b"\xff\xd8\xff"):
+                            raise Problem(400, f"“{label}” isn't a JPEG picture.")
+                        _write_bytes(self.picture_path(pid), data)
+                        _write_bytes(self.thumb_path(pid), thumb if thumb.startswith(b"\xff\xd8\xff") else data)
+                        continue
+                    item.update(kind="video", sound=bool(it.get("sound")), status="converting")
+                    dest = self.incoming_path(pid)
+                    _extract(z, member, dest, MAX_VIDEO, label)
+                    try:
+                        probe = _probe(ffprobe, dest)
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        raise Problem(400, f"“{label}” isn't a video the hub can read.")
+                    if not probe["video"]:
+                        raise Problem(400, f"“{label}” has no video in it.")
+                    if not _ready_to_play(probe):
+                        convert.append(pid)  # from another program, or edited: convert it like an upload
+                        continue
+                    os.replace(dest, self.video_path(pid))  # as exported: ready to play
+                    _stills(ffmpeg, self.video_path(pid), self.picture_path(pid), self.thumb_path(pid),
+                            probe["duration"])
+                    size, digest = _file_hash(self.video_path(pid))
+                    item.update(status="ready", seconds=round(probe["duration"], 2), size=size, sha256=digest)
+        except zipfile.BadZipFile as e:
+            for item in added:
+                self._remove_files(item["id"])
+            raise Problem(400, f"That ZIP is damaged: {e}")
+        except BaseException:
+            for item in added:
+                self._remove_files(item["id"])
+            raise
+        name = _clean_text(meta.get("name"), "", default="Imported set")
+        with self.lock:
+            taken, base, n = {s["name"] for s in self.data["sets"].values()}, name, 1
+            while name in taken:
+                n += 1
+                name = f"{base} ({n})"
+            sid = secrets.token_hex(6)
+            try:
+                seconds = max(3, min(600, int(meta.get("seconds", 10))))
+            except (TypeError, ValueError):
+                seconds = 10
+            self.data["sets"][sid] = {"name": name, "seconds": seconds, "pictures": added}
+            self.save()
+        for pid in convert:
+            self._queue(pid)
+        log(f"imported the set '{name}': {len(added)} pictures and videos")
+        return {"id": sid, "name": name, "count": len(added)}
 
     # --- TVs
 
@@ -2440,6 +3551,7 @@ class Hub:
             del self.data["displays"][name]
             self.status.pop(name, None)
             self.restarts.pop(name, None)
+            self.wifi_requests.pop(name, None)
             self.save()
         return {"ok": True}
 
@@ -2534,6 +3646,12 @@ class HubHandler(BaseHTTPRequestHandler):
             kind, pid = m.groups()
             return self._file(hub.picture_path(pid) if kind == "picture" else hub.thumb_path(pid),
                               cache=True)
+        m = re.fullmatch(r"/video/([0-9a-f]{12})\.mp4", path)
+        if m:
+            return self._file(hub.video_path(m.group(1)), cache=True, ctype="video/mp4")
+        m = re.fullmatch(r"/api/sets/([0-9a-f]{12})/export", path)
+        if m and not post:  # a download link: no X-TV header, and it changes nothing
+            return self._export(m.group(1))
         if path == "/api/state":
             return self._json(hub.state())
 
@@ -2551,6 +3669,17 @@ class HubHandler(BaseHTTPRequestHandler):
             return self._json(hub.link_finish(pid, self._json_body()))
         if path == "/api/sets":
             return self._json(hub.create_set(self._json_body()))
+        if path == "/api/uploads":
+            return self._json(hub.start_upload(self._json_body()))
+        m = re.fullmatch(r"/api/uploads/([0-9a-f]{16})(/done|/cancel)?", path)
+        if m:
+            uid, action = m.groups()
+            if action == "/done":
+                return self._json(hub.finish_upload(uid, self._json_body()))
+            if action == "/cancel":
+                return self._json(hub.cancel_upload(uid))
+            data = self._body(UPLOAD_CHUNK)
+            return self._json(hub.upload_part(uid, int(self.headers.get("X-Offset", "-1")), data))
         m = re.fullmatch(r"/api/sets/([0-9a-f]{12})(/pictures|/delete)?", path)
         if m:
             sid, action = m.groups()
@@ -2571,9 +3700,12 @@ class HubHandler(BaseHTTPRequestHandler):
             return self._json(hub.request_hub_update(self._json_body()))
         if path == "/api/updates/tvs":
             return self._json(hub.update_all_pis())
-        m = re.fullmatch(r"/api/displays/([A-Za-z0-9._-]{1,63})(/override|/forget|/restart|/update|/rollback)?", path)
+        m = re.fullmatch(r"/api/displays/([A-Za-z0-9._-]{1,63})(/override|/forget|/restart|/update|/rollback|/wifi)?",
+                         path)
         if m:
             name, action = m.groups()
+            if action == "/wifi":
+                return self._json(hub.request_wifi(name, self._json_body()))
             if action in ("/update", "/rollback"):
                 return self._json(hub.request_pi_update(name, rollback=action == "/rollback"))
             if action == "/override":
@@ -2653,19 +3785,62 @@ class HubHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def _file(self, path, cache=False):
+    def _file(self, path, cache=False, ctype="image/jpeg"):
         try:
             f = open(path, "rb")
         except FileNotFoundError:
             raise Problem(404, "no such picture")
         with f:
-            self.send_response(200)
-            self.send_header("Content-Type", "image/jpeg")
-            self.send_header("Content-Length", str(os.fstat(f.fileno()).st_size))
+            size = os.fstat(f.fileno()).st_size
+            # A byte range: browsers ask for videos in parts (Safari won't play them otherwise).
+            m = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", "").strip())
+            first, last, partial = 0, size - 1, bool(m and (m.group(1) or m.group(2)))
+            if partial:
+                if m.group(1):
+                    first = int(m.group(1))
+                    last = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
+                else:
+                    first = max(0, size - int(m.group(2)))
+                if first > last:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+            self.send_response(206 if partial else 200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            if partial:
+                self.send_header("Content-Range", f"bytes {first}-{last}/{size}")
+            self.send_header("Content-Length", str(last - first + 1))
             # A picture's id never gets reused, so browsers may keep it forever.
             self.send_header("Cache-Control", "private, max-age=31536000, immutable" if cache else "no-store")
             self.end_headers()
-            shutil.copyfileobj(f, self.wfile)
+            f.seek(first)
+            left = last - first + 1
+            while left > 0:
+                data = f.read(min(1024 * 1024, left))
+                if not data:
+                    break
+                self.wfile.write(data)
+                left -= len(data)
+
+    def _export(self, sid):
+        name, meta, files = self.hub.export_set(sid)
+        plain = re.sub(r"[^A-Za-z0-9 ._()-]", "_", name)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Disposition", f"attachment; filename=\"{plain}.zip\"; "
+                                                f"filename*=UTF-8''{urllib.parse.quote(name + '.zip')}")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")  # no Content-Length: the ZIP is made as it goes out
+        self.end_headers()
+        out = _Stream(self.wfile)
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED, allowZip64=True) as z:
+            z.writestr("set.json", meta)
+            for arcname, path in files:
+                z.write(path, arcname)
+        out.flush()
 
 
 class _HubServer(ThreadingHTTPServer):
@@ -2743,8 +3918,221 @@ def run_hub(port, data_dir=None, log_file=False):
     threading.Thread(target=_check_updates_loop, args=(hub,), daemon=True).start()
     threading.Thread(target=_send_beacon, args=(hub, _targets(os.environ.get("TV_BEACON_TO"), BEACON_PORT)),
                      daemon=True).start()
+    hub.start_media()
+    if not hub._media_state()["ffmpeg"]:
+        log(f"note: {hub._no_ffmpeg()}")
     log(f"tvctl {VERSION} hub '{hub.name}' (id {hub.identity.id}) on port {port}, data: {data_dir}")
     server.serve_forever()
+
+
+# ---------------------------------------------------------------- videos
+#
+# The hub converts every video once, when it's uploaded, into what a Pi Zero 2 W plays
+# smoothly with its hardware decoder: H.264 in an MP4, at most 1920x1080 and 30 frames a
+# second, with AAC sound. A still from it goes where a picture would (<id>.jpg): that's its
+# poster on the dashboard, and what a hub or Pi on a version before videos shows instead.
+# The Pis download videos a piece at a time over the encrypted link while the slideshow
+# carries on, check them against a SHA-256, and play them with mpv. Each picture shows for
+# its set's seconds; a video plays to its end.
+
+def _remove(path):
+    try:
+        os.remove(path)
+    except OSError:  # gone already, or (Windows) still open: it gets cleaned up later
+        pass
+
+
+def _size(n):
+    return f"{n / 1024 ** 3:.1f} GB" if n >= 1024 ** 3 else f"{max(1, round(n / 1024 ** 2))} MB"
+
+
+def _write_bytes(path, data):
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+def _file_hash(path):
+    """(size, SHA-256) of a file."""
+    h, size = hashlib.sha256(), 0
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+            size += len(block)
+    return size, h.hexdigest()
+
+
+def _file_name(name, default):
+    """A name that's safe as a file name on Windows, Mac and Linux."""
+    name = re.sub(r'[\x00-\x1f<>:"/\\|?*]', "_", str(name or "")).strip(" .")[:80].strip(" .")
+    return name or default
+
+
+def _ffmpeg(data_dir=None, tool="ffmpeg"):
+    """Where ffmpeg (or ffprobe) is: TV_FFMPEG's folder, the PATH, or DATA/ffmpeg. None if nowhere."""
+    exe = tool + (".exe" if os.name == "nt" else "")
+    given = os.environ.get("TV_FFMPEG")
+    if given:
+        path = given if tool == "ffmpeg" else os.path.join(os.path.dirname(given), exe)
+        return path if os.path.isfile(path) else None
+    found = shutil.which(tool)
+    if found:
+        return found
+    for folder in ([os.path.join(data_dir, "ffmpeg"), os.path.join(data_dir, "ffmpeg", "bin")] if data_dir else []):
+        if os.path.isfile(os.path.join(folder, exe)):
+            return os.path.join(folder, exe)
+    return None
+
+
+def _probe(ffprobe, path):
+    """What ffprobe says about a file: {"duration", "video" (its first video stream), "audio", "format"}."""
+    r = subprocess.run([ffprobe, "-v", "error", "-show_entries",
+                        "format=duration,format_name:stream=index,codec_type,codec_name,width,height,pix_fmt,"
+                        "color_transfer,avg_frame_rate:stream_disposition=attached_pic", "-of", "json", path],
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+    if r.returncode:
+        raise ValueError(_tail(r.stderr.decode("utf-8", "replace"), 1) or "ffprobe couldn't read it")
+    info = json.loads(r.stdout or b"{}")
+    streams, fmt = info.get("streams") or [], info.get("format") or {}
+    video = next((s for s in streams if s.get("codec_type") == "video"  # not a music file's cover picture
+                  and not (s.get("disposition") or {}).get("attached_pic")), None)
+    try:
+        duration = float(fmt.get("duration"))
+    except (TypeError, ValueError):
+        duration = 0.0
+    return {"duration": duration, "video": video, "format": fmt.get("format_name", ""),
+            "audio": any(s.get("codec_type") == "audio" for s in streams)}
+
+
+def _fps(rate):
+    num, _, den = str(rate or "0/1").partition("/")
+    try:
+        return float(num) / float(den or 1)
+    except (ValueError, ZeroDivisionError):
+        return 0.0
+
+
+def _ready_to_play(probe):
+    """Already what the hub converts videos to (one exported from a hub, say)."""
+    v = probe["video"] or {}
+    return ("mp4" in probe["format"] and v.get("codec_name") == "h264" and v.get("pix_fmt") == "yuv420p"
+            and 0 < (v.get("width") or 0) <= 1920 and 0 < (v.get("height") or 0) <= 1080
+            and _fps(v.get("avg_frame_rate")) <= 30.5)
+
+
+_zscale = {}
+
+
+def _convert_args(ffmpeg, src, dst, probe):
+    v = probe["video"]
+    # No bigger than 1920x1080 (never bigger than it was), even sizes, square pixels. Phone
+    # videos come out upright: ffmpeg applies their rotation.
+    vf = "scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
+    if v.get("color_transfer") in ("smpte2084", "arib-std-b67"):  # HDR, as iPhones record: map it to normal colours
+        if ffmpeg not in _zscale:
+            r = subprocess.run([ffmpeg, "-hide_banner", "-filters"], stdin=subprocess.DEVNULL, capture_output=True,
+                               timeout=60)
+            _zscale[ffmpeg] = b" zscale " in r.stdout
+        if _zscale[ffmpeg]:
+            vf += (",zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
+                   "zscale=t=bt709:m=bt709:r=tv")
+    vf += ",format=yuv420p"
+    nice = ["nice", "-n", "10"] if os.name != "nt" and shutil.which("nice") else []  # the dashboard stays quick
+    return nice + [ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-i", src,
+                   "-map", f"0:{v['index']}", "-map", "0:a:0?", "-sn", "-dn", "-map_metadata", "-1",
+                   "-vf", vf, "-fpsmax", "30",
+                   "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-maxrate", "8M", "-bufsize", "16M",
+                   "-profile:v", "high", "-level:v", "4.1",
+                   "-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000",
+                   "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", "-f", "mp4", dst]
+
+
+def _stills(ffmpeg, video, poster, thumb, duration):
+    """A still from a video, a second in (or less, for a short one): full size, and as a thumbnail."""
+    at = f"{min(1.0, duration / 3):.2f}"
+    for out, w, h in ((poster, 1920, 1080), (thumb, 400, 224)):  # even sizes: JPEG halves the colour resolution
+        r = subprocess.run([ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-ss", at, "-i", video,
+                            "-frames:v", "1", "-vf", f"scale={w}:{h}:force_original_aspect_ratio=decrease:"
+                            f"force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1", "-q:v", "3",
+                            "-f", "image2", "-c:v", "mjpeg", out + ".new"],
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
+        try:
+            with open(out + ".new", "rb") as f:
+                good = not r.returncode and f.read(3) == b"\xff\xd8\xff"
+        except OSError:
+            good = False
+        if not good:
+            _remove(out + ".new")
+            raise ValueError("couldn't take a still from it: " + _tail(r.stderr.decode("utf-8", "replace"), 1))
+        os.replace(out + ".new", out)
+
+
+def _for_pi(p, can_video):
+    """What a Pi gets to know about a picture or video in its sets (None: nothing yet)."""
+    item = {"id": p["id"], "start": p["start"], "end": p["end"]}
+    if p.get("kind") == "video":
+        if p.get("status") != "ready":
+            return None
+        if can_video:  # a Pi on a version before videos gets the still, as a picture
+            item.update(kind="video", name=p["name"], size=p["size"], sha256=p["sha256"],
+                        sound=bool(p.get("sound")), seconds=p.get("seconds"))
+    return item
+
+
+class _Stream:
+    """Where zipfile writes an export: straight out to the browser, in pieces of a megabyte."""
+
+    def __init__(self, raw):
+        self.raw, self.buf = raw, bytearray()
+
+    def write(self, data):
+        self.buf += data
+        if len(self.buf) >= 1024 * 1024:
+            self.flush()
+        return len(data)
+
+    def flush(self):
+        if self.buf:
+            self.raw.write(bytes(self.buf))
+            self.buf.clear()
+
+
+def _zip_member(z, name, needed=True):
+    try:
+        return z.getinfo(str(name))
+    except KeyError:
+        if needed:
+            raise Problem(400, f"“{name}” is missing from the ZIP.")
+        return None
+
+
+def _set_json(z):
+    info = _zip_member(z, "set.json", needed=False)
+    if not info:
+        raise Problem(400, "That ZIP isn't an exported picture set (there's no set.json in it).")
+    if info.file_size > 4 * 1024 * 1024:
+        raise Problem(400, "The set.json in that ZIP is too big.")
+    try:
+        meta = json.loads(z.read(info))
+    except ValueError:
+        raise Problem(400, "The set.json in that ZIP is damaged.")
+    if not isinstance(meta, dict) or meta.get("lobbytv") != "set" or not isinstance(meta.get("items"), list):
+        raise Problem(400, "That ZIP isn't an exported picture set.")
+    if not isinstance(meta.get("format", 1), int) or meta.get("format", 1) > 1:
+        raise Problem(400, "That set was exported by a newer version of tvctl. Update the hub, then import it.")
+    return meta
+
+
+def _extract(z, member, dest, limit, label):
+    """Copy one file out of a ZIP, no bigger than it says it is (or than limit)."""
+    if member.file_size > limit:
+        raise Problem(400, f"“{label}” is too big (the limit is {_size(limit)}).")
+    left = member.file_size
+    with z.open(member) as src, open(dest, "wb") as out:
+        for block in iter(lambda: src.read(1024 * 1024), b""):
+            left -= len(block)
+            if left < 0:
+                raise Problem(400, f"“{label}” is bigger than the ZIP says.")
+            out.write(block)
 
 
 # ---------------------------------------------------------------- updates

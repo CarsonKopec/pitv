@@ -140,7 +140,7 @@ check("player downloaded only its set's pictures", cached == sorted(p + ".jpg" f
 player.step()
 cec = json.load(open(cec_state))
 check("schedule on: TV woken + input switched", cec["power"] == "on" and any("--active-source" in l for l in cec["log"]))
-plist = [pid for pid, _ in player._playlist([sid_sun], today.isoformat())]
+plist = [pid for pid, *_ in player._playlist([sid_sun], today.isoformat())]
 check("playlist skips ended + not-yet pictures, keeps order", plist == [p_concert, p_welcome], plist)
 
 def pixel(x=960, y=540):

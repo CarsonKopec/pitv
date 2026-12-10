@@ -6,22 +6,25 @@
     python tests/run_all.py --keep           keep the test folders (linking's has pictures of the simulated TV)
 
 Needs Python 3.8+ and the cryptography package; the suites that draw on the screen also need Pillow
-and are skipped without it (a hub doesn't need Pillow). The suites use TCP/UDP ports 18766-18834
-and 47812 on 127.0.0.1, so run one copy at a time.
+and are skipped without it (a hub doesn't need Pillow), and the videos suite needs ffmpeg and ffprobe
+on the PATH. The suites use TCP/UDP ports 18740-18834 and 47812 on 127.0.0.1, so run one copy at a time.
 """
 import os, shutil, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SUITES = [  # name, needs Pillow, what it covers
-    ("crypto", False, "the cryptography on its own"),
-    ("minimal", False, "linking with only Python and the cryptography package"),
-    ("hub_service", False, "the hub as the installers run it, and a Pi linking to it"),
-    ("screen", True, "drawing pictures and text on the Pi's screen"),
-    ("linking", True, "discovery, link codes, the encrypted link, and attacks on it"),
-    ("features", True, "the dashboard's features end to end"),
-    ("restart", True, "Restart Pi"),
-    ("updates", True, "updates from GitHub Releases, for the hub and the Pis, and Roll back"),
+SUITES = [  # name, what it needs besides cryptography, what it covers
+    ("crypto", (), "the cryptography on its own"),
+    ("minimal", (), "linking with only Python and the cryptography package"),
+    ("hub_service", (), "the hub as the installers run it, and a Pi linking to it"),
+    ("screen", ("pillow",), "drawing pictures and text on the Pi's screen"),
+    ("linking", ("pillow",), "discovery, link codes, the encrypted link, and attacks on it"),
+    ("features", ("pillow",), "the dashboard's features end to end"),
+    ("restart", ("pillow",), "Restart Pi"),
+    ("updates", ("pillow",), "updates from GitHub Releases, for the hub and the Pis, and Roll back"),
+    ("videos", ("pillow", "ffmpeg"), "videos: upload, conversion, download and playing; exporting and importing sets"),
+    ("wifi", (), "a Pi's Wi-Fi from its Settings: scanning, joining, going back, forgetting"),
 ]
+MISSING = {"pillow": "Pillow: pip install pillow", "ffmpeg": "ffmpeg and ffprobe on the PATH"}
 
 
 def main(args):
@@ -35,20 +38,24 @@ def main(args):
         import cryptography  # noqa: F401
     except ImportError:
         sys.exit("The cryptography package is missing: pip install cryptography  (Debian/Ubuntu: apt install python3-cryptography)")
+    have = set()
     try:
         import PIL  # noqa: F401
-        have_pillow = True
+        have.add("pillow")
     except ImportError:
-        have_pillow = False
+        pass
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        have.add("ffmpeg")
 
     root = tempfile.mkdtemp(prefix="tvctl-tests-")
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
     results = []
-    for name, needs_pillow, what in SUITES:
+    for name, needs, what in SUITES:
         if wanted and name not in wanted:
             continue
-        if needs_pillow and not have_pillow:
-            print(f"SKIP  {name:12} {what} (needs Pillow: pip install pillow)")
+        missing = [MISSING[n] for n in needs if n not in have]
+        if missing:
+            print(f"SKIP  {name:12} {what} (needs {', '.join(missing)})")
             results.append((name, None))
             continue
         folder = os.path.join(root, name)

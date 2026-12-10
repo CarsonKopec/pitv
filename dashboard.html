@@ -33,7 +33,7 @@
   button:hover, .button:hover { border-color: #aab2bf; }
   button:disabled { opacity: .45; cursor: default; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  button.link { border: 0; background: none; color: var(--accent); padding: .3rem .2rem; }
+  button.link, a.link { border: 0; background: none; color: var(--accent); padding: .3rem .2rem; text-decoration: none; }
   .danger { color: var(--bad) !important; }
   input, select { font: inherit; padding: .4rem .55rem; border: 1px solid #cfd4dc; border-radius: 8px;
            background: #fff; color: var(--ink); }
@@ -85,6 +85,7 @@
   .notice { margin-top: .5rem; padding: .45rem .6rem; border-radius: 8px; background: var(--accent-soft);
             color: var(--accent); font-size: .88rem; }
   .notice.good { background: var(--good-soft); color: var(--good); }
+  .notice.bad { background: var(--warn-soft); color: var(--warn); }
   .notice:empty { display: none; }
   .push-right { margin-left: auto; }
   .updates { margin-bottom: 1rem; }
@@ -123,6 +124,13 @@
   .pic figcaption { display: flex; flex-direction: column; gap: .15rem; padding: .3rem .45rem; font-size: .8rem; }
   .pic .pname { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .pic.ended img { opacity: .35; }
+  .pic .frame { position: relative; display: block; }
+  .pic .waiting { display: grid; place-items: center; aspect-ratio: 16 / 9; background: #14161a; color: #c9ced8;
+                  font-size: .8rem; text-align: center; padding: .4rem; }
+  .pic.failed .waiting { background: var(--warn-soft); color: var(--bad); }
+  .pic .length { position: absolute; left: .35rem; bottom: .35rem; padding: .05rem .4rem; border-radius: 4px;
+                 background: rgba(0, 0, 0, .7); color: #fff; font-size: .72rem; font-weight: 600; }
+  .media-note { margin: 0 0 1rem; }
   .pic.dragging { opacity: .4; }
   .pic.drop-here { outline: 3px solid var(--accent); outline-offset: -3px; }
   .badge { align-self: flex-start; font-size: .72rem; font-weight: 600; padding: .05rem .4rem; border-radius: 4px;
@@ -130,11 +138,31 @@
   .badge.ended { background: #eceef2; color: var(--muted); }
   .badge.future { background: var(--warn-soft); color: var(--warn); }
 
+  /* a Pi's settings */
+  #tv-dialog section { display: grid; gap: .5rem; }
+  #tv-dialog h3 { margin: 0; }
+  .wifi { display: grid; gap: .5rem; }
+  .wifi-now { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; }
+  .wifi-now > div { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+  .nets { display: grid; gap: .3rem; max-height: 17rem; overflow: auto; }
+  .net { display: flex; align-items: center; gap: .6rem; width: 100%; text-align: left; }
+  .net.current { border: 1px solid #b9dcc6; border-radius: 8px; padding: .45rem .85rem; background: var(--good-soft); }
+  .net.chosen { border-color: var(--accent); background: var(--accent-soft); }
+  .net .ssid, .saved-row .ssid { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bars { display: inline-flex; align-items: flex-end; gap: 2px; height: 14px; flex: none; }
+  .bars i { width: 4px; border-radius: 1px; background: #cfd4dc; }
+  .bars i.on { background: var(--ink); }
+  .saved-row { display: flex; align-items: center; gap: .6rem; padding: .2rem 0; border-top: 1px solid var(--line); }
+  .join { display: grid; gap: .6rem; padding: .8rem; border-radius: 10px; background: var(--accent-soft); }
+  .join .actions { margin-top: 0; }
+
   /* dialog, uploads, toast */
   dialog { border: 0; border-radius: 14px; padding: 0; width: min(640px, calc(100vw - 2rem)); }
   dialog::backdrop { background: rgba(15, 20, 30, .5); }
   dialog .big { display: block; width: 100%; aspect-ratio: 16 / 9; max-height: 40vh; object-fit: contain;
                 background: #14161a; }
+  dialog .waiting { display: grid; place-items: center; color: #c9ced8; padding: 1rem; text-align: center; }
+  .check { display: flex; gap: .5rem; align-items: center; }
   .dlg-body { padding: 1rem; display: grid; gap: .75rem; }
   .dlg-body p { margin: 0; }
   #uploads { position: fixed; right: 1rem; bottom: 1rem; z-index: 10; width: min(360px, calc(100vw - 2rem));
@@ -160,7 +188,7 @@
   <h1>Lobby TVs</h1>
   <nav>
     <button class="tab" data-tab="tvs">TVs</button>
-    <button class="tab" data-tab="sets">Pictures</button>
+    <button class="tab" data-tab="sets">Pictures &amp; videos</button>
   </nav>
   <a href="/logout">Log out</a>
 </header>
@@ -170,6 +198,7 @@
   <footer id="foot"></footer>
 </main>
 <dialog id="pic-dialog"></dialog>
+<dialog id="tv-dialog" aria-label="Pi settings"></dialog>
 
 <script>
 'use strict';
@@ -254,6 +283,17 @@ function fmtDays(days) {
 }
 const fmtBlock = b => `${fmtDays(b.days)} ${fmtTime(b.start)}–${fmtTime(b.end)}`;
 const setName = id => (state.sets.find(s => s.id === id) || {}).name;
+function fmtLength(seconds) {
+  const s = Math.round(seconds || 0), h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60;
+  return (h ? `${h}:${pad(m)}` : `${m}`) + ':' + pad(s % 60);
+}
+function countText(s) {
+  const v = s.pictures.filter(p => p.kind === 'video').length, n = s.pictures.length - v;
+  const parts = [];
+  if (n || !v) parts.push(`${n} picture${n === 1 ? '' : 's'}`);
+  if (v) parts.push(`${v} video${v === 1 ? '' : 's'}`);
+  return parts.join(', ');
+}
 function findPicture(pid) {
   for (const s of state.sets) for (const p of s.pictures) if (p.id === pid) return { s, p };
   return null;
@@ -461,6 +501,7 @@ function makeTVCard(name) {
     c.summary,
     el('div', { class: 'actions' },
       el('button', { class: 'link', onclick: () => openEditor(c) }, 'Edit name and schedule'),
+      el('button', { class: 'link', onclick: () => openSettings(c) }, 'Settings'),
       c.update, c.rollback, c.restart),
     c.panel);
   return c;
@@ -476,8 +517,10 @@ function updateTVCard(c, d) {
   const restarting = phase === 'restarting';
   const u = s.update && Date.now() - new Date(s.update.at).getTime() < 86400000 ? s.update : null;
   const updating = !!d.update_sent || !!(u && (u.state === 'working' || u.state === 'trying'));
-  c.pill.textContent = restarting ? 'Restarting' : updating ? 'Updating' : d.online ? 'Online' : 'Offline';
-  c.pill.className = 'pill ' + (restarting || updating ? 'busy' : d.online ? 'good' : 'bad');
+  const wifi = s.wifi || {}, switching = wifiSwitching(wifi.job);
+  c.pill.textContent = restarting ? 'Restarting' : updating ? 'Updating' : switching ? 'Switching Wi-Fi'
+    : d.online ? 'Online' : 'Offline';
+  c.pill.className = 'pill ' + (restarting || updating || switching ? 'busy' : d.online ? 'good' : 'bad');
   const canUpdate = d.linked && s.can_update;
   c.update.hidden = !canUpdate || s.version === state.version;
   c.update.textContent = `Update to ${state.version}`;
@@ -487,7 +530,8 @@ function updateTVCard(c, d) {
   c.rollback.disabled = !d.online || updating || restarting;
   c.restart.disabled = !d.online || restarting || !d.linked;
   c.restart.title = restarting ? 'Already restarting' : d.online ? '' : 'This Pi is offline, so it can’t get the message';
-  c.details.textContent = d.online ? infoParts(s.system || {}, false).join(' · ') : '';
+  c.details.textContent = d.online ? [...infoParts(s.system || {}, false),
+    wifi.ssid && `Wi-Fi “${wifi.ssid}” ${wifi.signal != null ? wifi.signal + '%' : ''}`.trim()].filter(Boolean).join(' · ') : '';
 
   const pic = d.online && s.picture && findPicture(s.picture);
   if (pic) {
@@ -508,6 +552,9 @@ function updateTVCard(c, d) {
   } else if (restarting && !d.online) {
     c.line1.textContent = 'Restarting…';
     c.line2.textContent = 'It should be back in about a minute.';
+  } else if (!d.online && switching) {
+    c.line1.textContent = 'Switching Wi-Fi…';
+    c.line2.textContent = `To “${switching.ssid}”. If it can’t reach the hub through it, it goes back to the network it was on by itself.`;
   } else if (!d.online && d.connecting) {
     c.line1.textContent = 'Linked. Connecting…';
     c.line2.textContent = 'The Pi makes its first encrypted check-in within a few seconds.';
@@ -518,7 +565,7 @@ function updateTVCard(c, d) {
     const tv = { on: 'TV is on', standby: 'TV is in standby', 'to-on': 'TV is turning on',
                  'to-standby': 'TV is turning off', checking: 'Checking the TV…',
                  'not answering': 'TV isn’t answering over HDMI' }[s.tv] || 'Can’t check the TV over HDMI';
-    c.line1.textContent = tv + (pic ? ' · showing “' + pic.p.name + '”' : '');
+    c.line1.textContent = tv + (pic ? (pic.p.kind === 'video' ? ' · playing “' : ' · showing “') + pic.p.name + '”' : '');
     const until = s.until ? ' until ' + fmtWhen(s.until) : '';
     if (s.mode === 'manual') {
       c.line2.textContent = (s.wanted === 'on' ? 'Turned on by hand' : 'Turned off by hand') +
@@ -540,6 +587,8 @@ function updateTVCard(c, d) {
       ? `This Pi's time zone seems to differ from the hub's by ${hours} hour${hours > 1 ? 's' : ''}, so schedules and “Turn on now” can run at the wrong time. Set the Pi and the hub to the church’s time zone (sudo timedatectl set-timezone Area/City on each).`
       : `This Pi's clock is ${mins} minutes off from the hub's, so its schedule will run at the wrong time. Check its time zone and internet connection.`);
   }
+  if (d.online && wifi.job && wifi.job.action === 'connect' && wifi.job.state === 'failed')
+    problems.push('Wi-Fi: ' + wifi.job.message);
   if (phase === 'failed')
     problems.push(d.online && /^couldn.t restart/.test(s.problem || '')
       ? 'Unplug the Pi’s power for a few seconds and plug it back in instead.'
@@ -557,6 +606,13 @@ function updateTVCard(c, d) {
     updateNote = d.update_sent === 'rollback' ? 'Roll back sent…' : 'Update sent…';
   else if (u && u.state === 'done' && Date.now() - new Date(u.at).getTime() < 900000)
     updateNote = u.action === 'rollback' ? `Rolled back to ${u.to}.` : `Updated to ${u.to}.`;
+  else if (switching)
+    updateNote = `Switching to the Wi-Fi network “${switching.ssid}”… it may be out of touch for a minute.`;
+  else if (d.online && s.video_player === 'installing')
+    updateNote = 'Installing the video player on this Pi. Its videos play once that’s done (a few minutes).';
+  else if (d.online && s.download)
+    updateNote = `Downloading the video “${s.download.name}” to this Pi: ${Math.floor(100 * s.download.done / s.download.total)}%. ` +
+      'It plays once it’s all there.';
   c.problem.textContent = problems.join(' ');
   c.notice.textContent = restarting ? 'Restarting… the TV may go black for about a minute.' :
     phase === 'done' ? 'Restarted ' + ago(d.restart.at) + ' and back up.' : updateNote;
@@ -573,6 +629,186 @@ function updateTVCard(c, d) {
     ? el('div', {}, el('strong', {}, 'Schedule'), el('ul', {}, d.schedule.map(b => el('li', {},
         fmtBlock(b), el('span', { class: 'sub' }, ' · ' + (b.sets.map(setName).filter(Boolean).join(', ') || 'no pictures'))))))
     : el('div', { class: 'sub' }, 'No schedule yet. The TV stays off unless you turn it on.'));
+}
+
+// ---------------------------------------------------------------- a Pi's settings
+// For now: what the Pi is, and its Wi-Fi. A change goes to the Pi with its next check-in (every few
+// seconds), over its encrypted link. Joining a network is tried first: if the Pi can't reach the hub
+// through it, it goes back to the network it was on by itself.
+
+let settings = null;  // the open Settings dialog: {name, title, host, about, wifi, join, chosen, sent, sentAt, shown, timer}
+const WIFI_BUSY = ['working', 'switching', 'checking'];
+const WIFI_KIND = { open: 'Open', owe: 'Open', wpa: 'Password', sae: 'Password (WPA3)',
+                    enterprise: 'Needs a username: not here', wep: 'Old WEP security: not here' };
+
+function wifiSwitching(job) {
+  return job && job.action === 'connect' && WIFI_BUSY.includes(job.state)
+    && Date.now() - new Date(job.at).getTime() < 300000 ? job : null;
+}
+
+function openSettings(c) {
+  const dlg = $('#tv-dialog');
+  settings = { name: c.name, title: el('h2'), host: el('div', { class: 'sub' }), about: el('div', { class: 'sub' }),
+               wifi: el('div', { class: 'wifi' }), join: el('div'), saved: el('div', { class: 'wifi' }),
+               chosen: null, sent: null, sentAt: 0, shown: '' };
+  dlg.replaceChildren(el('div', { class: 'dlg-body' },
+    el('div', {}, settings.title, settings.host),
+    el('section', {}, el('h3', {}, 'This Pi'), settings.about),
+    el('section', {}, el('h3', {}, 'Wi-Fi'), settings.wifi, settings.join, settings.saved),
+    el('div', { class: 'actions end' }, el('button', { onclick: () => dlg.close() }, 'Close'))));
+  settings.timer = setInterval(() => { if (!document.hidden) refresh(); }, 2000);
+  renderSettings(true);
+  dlg.showModal();
+}
+
+function renderSettings(force) {
+  if (!settings) return;
+  const d = state.displays.find(x => x.name === settings.name);
+  if (!d) return $('#tv-dialog').close();
+  const s = d.status || {}, w = s.wifi;
+  settings.title.textContent = `${d.label}: settings`;
+  settings.host.textContent = d.name + (d.ip ? ' · ' + d.ip : '') + (d.online ? '' : ' · offline');
+  settings.about.textContent = [...infoParts(s.system || {}, true), s.version && `tvctl ${s.version}`]
+    .filter(Boolean).join(' · ') || 'Nothing heard from this Pi yet.';
+  // A request the Pi ignored (it was busy) stops being waited for.
+  if (settings.sent && Date.now() - settings.sentAt > 5000 && !(d.wifi_sent && d.wifi_sent.id === settings.sent)
+      && !(w && w.job && w.job.id === settings.sent)) settings.sent = null;
+  const key = JSON.stringify([d.online, s.version, w, d.wifi_sent, settings.sent, settings.chosen]);
+  if (!force && key === settings.shown) return;
+  settings.shown = key;
+  const [top, saved] = wifiView(d);
+  settings.wifi.replaceChildren(...top);
+  settings.saved.replaceChildren(...saved);
+}
+
+function wifiView(d) {
+  const s = d.status || {}, w = s.wifi;
+  const switching = w && wifiSwitching(w.job);
+  if (!d.online && !switching)
+    return [[el('p', { class: 'sub' }, 'This Pi is offline, so its Wi-Fi can’t be changed from here. ' +
+      'If it lost its Wi-Fi, see “A Pi lost its Wi-Fi” in the README.')], []];
+  if (!w)
+    return [[el('p', { class: 'sub' }, `This Pi has tvctl ${s.version || 'an older version'}. ` +
+      `Update it to ${state.version} to change its Wi-Fi from here.`)], []];
+  if (!w.can) return [[el('p', { class: 'problem' }, w.why.charAt(0).toUpperCase() + w.why.slice(1) + '.')], []];
+  const job = w.job, pending = settings.sent && !(job && job.id === settings.sent);
+  const busy = !d.online || pending || (job && WIFI_BUSY.includes(job.state));
+  const parts = [el('div', { class: 'wifi-now' },
+    el('div', {}, w.ssid ? ['On ', el('strong', {}, w.ssid), signalBars(w.signal)] : 'Not on a Wi-Fi network'),
+    el('button', { class: w.scan ? '' : 'primary', disabled: busy, onclick: () => wifiAction({ action: 'scan' }) },
+      w.scan ? 'Look again' : 'Look for networks'))];
+  const note = wifiNote(w, job, pending);
+  if (note) parts.push(note);
+  if (w.scan) {
+    parts.push(el('div', { class: 'sub' }, `Networks this Pi can see (${ago(w.scan.at)}). Click one to join it.`));
+    parts.push(el('div', { class: 'nets' }, w.scan.networks.map(n => netRow(n, w, busy)),
+      el('button', { class: 'net' + (settings.chosen && settings.chosen.hidden ? ' chosen' : ''), disabled: busy,
+                     onclick: () => chooseNetwork({ ssid: '', kind: 'wpa', hidden: true }) },
+        el('span', { class: 'ssid' }, 'Other network… (one that hides its name)'))));
+  }
+  const saved = !w.saved || !w.saved.length ? [] : [
+    el('div', { class: 'sub' }, 'Saved on this Pi. It joins these by itself when it can’t find the one it’s on:'),
+    el('div', {}, w.saved.map(p => el('div', { class: 'saved-row' },
+      el('span', { class: 'ssid' }, p.ssid || p.name),
+      p.uuid === w.active ? el('span', { class: 'sub' }, 'In use')
+        : el('button', { class: 'link danger', disabled: busy, onclick: () => forgetWifi(p) }, 'Forget'))))];
+  return [parts, saved];
+}
+
+function wifiNote(w, job, pending) {
+  if (pending) return el('div', { class: 'notice' }, 'Sent. The Pi picks it up within a few seconds…');
+  if (!job || job.action === 'scan' && job.state === 'done') return null;
+  const to = job.ssid ? `“${job.ssid}”` : 'the new network';
+  if (WIFI_BUSY.includes(job.state))
+    return el('div', { class: 'notice' }, job.action === 'scan' ? 'Looking for networks… (up to half a minute)'
+      : job.action === 'forget' ? 'Forgetting it…'
+      : job.state === 'checking' ? `On ${to}. Checking it can reach the hub through it…`
+      : `Switching to ${to}… This TV can be out of touch for a minute or two meanwhile. If it can’t reach ` +
+        `the hub through ${to}, it goes back to the network it was on by itself.`);
+  return el('div', { class: 'notice ' + (job.state === 'done' ? 'good' : 'bad') }, job.message);
+}
+
+function signalBars(signal) {
+  const lit = signal >= 70 ? 4 : signal >= 50 ? 3 : signal >= 30 ? 2 : signal > 0 ? 1 : 0;
+  return el('span', { class: 'bars', title: `Signal ${signal}%`, role: 'img', 'aria-label': `Signal ${signal}%` },
+    [1, 2, 3, 4].map(i => el('i', { class: i <= lit ? 'on' : '', style: `height: ${i * 25}%` })));
+}
+
+function netRow(n, w, busy) {
+  // What it's on and what's saved as of now: the scan may be from before a switch.
+  n = { ...n, in_use: n.ssid === w.ssid, saved: (w.saved || []).some(p => p.ssid === n.ssid) };
+  const can = n.kind !== 'enterprise' && n.kind !== 'wep';
+  const label = n.in_use ? 'Connected' : n.saved ? 'Saved' : WIFI_KIND[n.kind] || '';
+  if (n.in_use)
+    return el('div', { class: 'net current' }, signalBars(n.signal), el('span', { class: 'ssid' }, n.ssid),
+      el('span', { class: 'sub' }, label));
+  const chosen = settings.chosen && !settings.chosen.hidden && settings.chosen.ssid === n.ssid;
+  return el('button', { class: 'net' + (chosen ? ' chosen' : ''), disabled: busy || !can,
+                        onclick: () => chooseNetwork(n) },
+    signalBars(n.signal), el('span', { class: 'ssid' }, n.ssid), el('span', { class: 'sub' }, label));
+}
+
+function chooseNetwork(n) {
+  const d = state.displays.find(x => x.name === settings.name);
+  const w = ((d || {}).status || {}).wifi || {};
+  settings.chosen = { ssid: n.ssid, hidden: !!n.hidden };
+  const needs = n.hidden || n.kind === 'wpa' || n.kind === 'sae';
+  const name = n.hidden ? el('input', { maxlength: 32, autocomplete: 'off', spellcheck: 'false' }) : null;
+  const pw = needs ? el('input', { type: 'password', autocomplete: 'off', spellcheck: 'false', maxlength: 64,
+    placeholder: n.saved ? 'Leave empty to use the saved one' : n.hidden ? 'Leave empty for an open network' : '' }) : null;
+  const show = pw && el('input', { type: 'checkbox', onchange: () => { pw.type = show.checked ? 'text' : 'password'; } });
+  const go = () => {
+    const ssid = n.hidden ? name.value : n.ssid, password = pw ? pw.value : '';
+    if (!ssid) return toast('Type the network’s name.', true);
+    if (new TextEncoder().encode(ssid).length > 32) return toast('A network’s name is at most 32 characters.', true);
+    if (pw && !password && !n.saved && !n.hidden) return toast('Type the network’s password.', true);
+    if (password && !(password.length >= 8 && password.length <= 63 && /^[\x20-\x7e]*$/.test(password)
+                      || /^[0-9a-f]{64}$/i.test(password)))
+      return toast('A Wi-Fi password is 8 to 63 characters: letters, numbers, spaces and the symbols on a keyboard.', true);
+    wifiAction({ action: 'connect', ssid, password: password || null, hidden: !!n.hidden });
+  };
+  const onEnter = e => { if (e.key === 'Enter') go(); };
+  if (name) name.addEventListener('keydown', onEnter);
+  if (pw) pw.addEventListener('keydown', onEnter);
+  const back = w.ssid ? `“${w.ssid}”` : 'the network it’s on';
+  settings.join.replaceChildren(el('div', { class: 'join' },
+    el('strong', {}, n.hidden ? 'Join a network that hides its name' : `Join “${n.ssid}”`),
+    name && el('label', { class: 'field' }, 'Network name (exactly as it’s spelled)', name),
+    pw && el('label', { class: 'field' }, 'Password', pw),
+    pw && el('label', { class: 'check' }, show, 'Show the password'),
+    !pw && el('p', { class: 'sub' }, 'An open network: no password needed. Anyone nearby can join it too.'),
+    el('p', { class: 'sub' }, `The Pi switches, then checks it can reach the hub through it. If it can’t, it goes ` +
+      `back to ${back} by itself within about two minutes. The TV keeps showing its pictures meanwhile.`),
+    el('div', { class: 'actions end' },
+      el('button', { onclick: cancelJoin }, 'Cancel'),
+      el('button', { class: 'primary', onclick: go }, 'Join'))));
+  (name || pw || settings.join.querySelector('.primary')).focus();
+  renderSettings(true);
+}
+
+function cancelJoin() {
+  settings.chosen = null;
+  settings.join.replaceChildren();
+  renderSettings(true);
+}
+
+function forgetWifi(p) {
+  if (!confirm(`Forget “${p.ssid || p.name}” on this Pi? It won’t join it by itself anymore.`)) return;
+  wifiAction({ action: 'forget', uuid: p.uuid });
+}
+
+async function wifiAction(body) {
+  const mine = settings;
+  try {
+    const r = await api(`/api/displays/${encodeURIComponent(mine.name)}/wifi`, body);
+    mine.sent = r.id;
+    mine.sentAt = Date.now();
+    if (body.action === 'connect') {  // the password goes with the form
+      mine.chosen = null;
+      mine.join.replaceChildren();
+    }
+    await refresh();
+  } catch (e) { toast(e.message, true); }
 }
 
 function updatePi(c) {
@@ -763,13 +999,18 @@ function renderSets(force) {
   if (tab !== 'sets' || dragging || (!force && shown === setsShown)) return;
   setsShown = shown;
   const scroll = window.scrollY;
+  const zip = el('input', { type: 'file', accept: '.zip,application/zip', hidden: true,
+    onchange: e => { importSets([...e.target.files]); e.target.value = ''; } });
+  const media = state.media || {};
   $('#sets').replaceChildren(
     el('div', { class: 'toolbar' },
-      el('p', { class: 'sub' }, 'Put pictures into sets, then choose which sets each TV shows on the TVs tab.'),
+      el('p', { class: 'sub' }, 'Put pictures and videos into sets, then choose which sets each TV shows on the TVs tab.'),
+      el('label', { class: 'button', title: 'Add a set from a ZIP that Export made, on this hub or another' }, 'Import a set', zip),
       el('button', { class: 'primary', onclick: newSet }, '+ New picture set')),
+    ...(media.ffmpeg === false ? [el('div', { class: 'problem media-note' }, media.note + '. Pictures work without it.')] : []),
     ...(state.sets.length ? state.sets.map(setCard) : [el('div', { class: 'card empty' },
       el('h2', {}, 'No pictures yet'),
-      el('p', {}, 'Make a picture set, like “Sunday announcements” or “Youth night”, then drop pictures into it.'))]));
+      el('p', {}, 'Make a picture set, like “Sunday announcements” or “Youth night”, then drop pictures and videos into it.'))]));
   window.scrollTo(0, scroll);
 }
 
@@ -785,25 +1026,27 @@ function usedBy(sid) {
 function setCard(s) {
   const dates = batchDates[s.id] || (batchDates[s.id] = { start: '', end: '' });
   const used = usedBy(s.id);
-  const files = el('input', { type: 'file', accept: 'image/*', multiple: true, hidden: true,
+  const files = el('input', { type: 'file', accept: 'image/*,video/*,.heic,.heif,.mov,.mkv,.m4v,.avi,.webm', multiple: true, hidden: true,
     onchange: e => { enqueue(s.id, [...e.target.files]); e.target.value = ''; } });
   const seconds = _unique([5, 8, 10, 15, 20, 30, 45, 60, 120, s.seconds]).sort((a, b) => a - b);
   const card = el('article', { class: 'card set' },
     el('div', { class: 'set-head' },
       el('h2', {}, s.name),
-      el('span', { class: 'sub' }, `${s.pictures.length} picture${s.pictures.length === 1 ? '' : 's'}`),
+      el('span', { class: 'sub' }, countText(s)),
       el('span', { class: 'spacer' }),
-      el('label', { class: 'sub' }, 'Each shows for ',
+      el('label', { class: 'sub', title: 'Videos play to their end' }, 'Each picture shows for ',
         el('select', { onchange: e => attempt(() => api(`/api/sets/${s.id}`, { seconds: +e.target.value })) },
           seconds.map(n => el('option', { value: n, selected: n === s.seconds }, n < 60 ? `${n} seconds` : `${n / 60} min`)))),
       el('button', { class: 'link', onclick: () => renameSet(s) }, 'Rename'),
+      el('a', { class: 'link', href: `/api/sets/${s.id}/export`, download: '',
+                title: 'Download this set as a ZIP: to keep, or to import on another hub' }, 'Export'),
       el('button', { class: 'link danger', onclick: () => deleteSet(s) }, 'Delete')),
     el('div', { class: 'sub used' }, used.length ? 'Shown on ' + used.join(', ')
       : 'Not on any TV yet. Add it to a TV’s schedule on the TVs tab.'),
     el('div', { class: 'drop' },
-      el('div', {}, el('strong', {}, 'Drop pictures here'), ' or ', el('label', { class: 'button' }, 'Choose pictures', files)),
+      el('div', {}, el('strong', {}, 'Drop pictures or videos here'), ' or ', el('label', { class: 'button' }, 'Choose files', files)),
       el('details', { open: !!(dates.start || dates.end) },
-        el('summary', {}, 'Only show the next pictures between certain dates (for events)'),
+        el('summary', {}, 'Only show the next ones between certain dates (for events)'),
         el('div', { class: 'times' },
           'From', el('input', { type: 'date', value: dates.start, oninput: e => { dates.start = e.target.value; } }),
           'until', el('input', { type: 'date', value: dates.end, oninput: e => { dates.end = e.target.value; } })))),
@@ -825,9 +1068,14 @@ function setCard(s) {
 
 function picTile(s, p) {
   const ds = dateState(p);
-  const fig = el('figure', { class: 'pic' + (ds.ended ? ' ended' : ''), draggable: 'true', title: p.name,
-                             onclick: () => openPicture(s.id, p.id) },
-    el('img', { src: `/thumb/${p.id}.jpg`, alt: '', loading: 'lazy', draggable: 'false' }),
+  const video = p.kind === 'video', ready = !video || p.status === 'ready';
+  const fig = el('figure', { class: 'pic' + (ds.ended ? ' ended' : '') + (video && p.status === 'failed' ? ' failed' : ''),
+                             draggable: 'true', title: p.name, onclick: () => openPicture(s.id, p.id) },
+    ready
+      ? el('span', { class: 'frame' }, el('img', { src: `/thumb/${p.id}.jpg`, alt: '', loading: 'lazy', draggable: 'false' }),
+          video && el('span', { class: 'length' }, '▶ ' + fmtLength(p.seconds)))
+      : el('span', { class: 'waiting' }, p.status === 'failed' ? 'Couldn’t convert this video'
+          : `Converting for the TVs… ${p.progress || 0}%`),
     el('figcaption', {}, el('span', { class: 'pname' }, p.name),
       ds.label && el('span', { class: 'badge' + (ds.ended ? ' ended' : ds.future ? ' future' : '') }, ds.label)));
   fig.addEventListener('dragstart', e => {
@@ -865,7 +1113,7 @@ function renameSet(s) {
 }
 function deleteSet(s) {
   const n = s.pictures.length;
-  if (!confirm(`Delete “${s.name}”${n ? ` and its ${n} picture${n === 1 ? '' : 's'}` : ''}? TVs stop showing ${n === 1 ? 'it' : 'them'} right away. This can’t be undone.`)) return;
+  if (!confirm(`Delete “${s.name}”${n ? ` and its ${countText(s)}` : ''}? TVs stop showing ${n === 1 ? 'it' : 'them'} right away. Export it first if you might want it back: this can’t be undone.`)) return;
   attempt(() => api(`/api/sets/${s.id}/delete`, {}), 'Deleted.');
 }
 
@@ -879,6 +1127,8 @@ function openPicture(sid, pid) {
   const start = el('input', { type: 'date', value: p.start || '' });
   const end = el('input', { type: 'date', value: p.end || '' });
   const move = el('select', {}, state.sets.map(x => el('option', { value: x.id, selected: x.id === sid }, x.name)));
+  const video = p.kind === 'video';
+  const sound = el('input', { type: 'checkbox', checked: !!p.sound });
   const shift = by => {
     const ids = s.pictures.map(x => x.id);
     ids.splice(idx, 1);
@@ -889,7 +1139,9 @@ function openPicture(sid, pid) {
   const save = () => {
     if (start.value && end.value && start.value > end.value) return toast('The “from” date is after the “until” date.', true);
     dlg.close();
-    attempt(() => api(`/api/pictures/${pid}`, { name: name.value, start: start.value, end: end.value, set: move.value }), 'Saved.');
+    const body = { name: name.value, start: start.value, end: end.value, set: move.value };
+    if (video) body.sound = sound.checked;
+    attempt(() => api(`/api/pictures/${pid}`, body), 'Saved.');
   };
   const remove = () => {
     if (!confirm(`Delete “${p.name}”? This can’t be undone.`)) return;
@@ -897,14 +1149,21 @@ function openPicture(sid, pid) {
     attempt(() => api(`/api/pictures/${pid}/delete`, {}), 'Deleted.');
   };
   dlg.replaceChildren(
-    el('img', { class: 'big', src: `/picture/${pid}.jpg`, alt: '' }),
+    !video ? el('img', { class: 'big', src: `/picture/${pid}.jpg`, alt: '' })
+      : p.status === 'ready' ? el('video', { class: 'big', src: `/video/${pid}.mp4`, poster: `/picture/${pid}.jpg`,
+                                             controls: true, preload: 'metadata' })
+      : el('div', { class: 'big waiting' }, p.status === 'failed' ? 'The hub couldn’t convert this video: ' + p.error
+          : `The hub is converting this video for the TVs (${p.progress || 0}%). It goes to the TVs when that’s done.`),
     el('div', { class: 'dlg-body' },
       el('label', { class: 'field' }, 'Name', name),
+      video && el('label', { class: 'check' }, sound, 'Play its sound on the TVs (at the TV’s own volume)'),
+      video && p.status === 'ready' && el('p', { class: 'sub' },
+        `${fmtLength(p.seconds)} long. A video plays to its end, then the next picture or video shows.`),
       el('div', { class: 'two' },
         el('label', { class: 'field' }, 'Show from', start),
         el('label', { class: 'field' }, 'Show until', end)),
       el('p', { class: 'sub' }, 'Leave the dates empty to show it all the time. After the “until” date it stops showing by itself.'),
-      el('label', { class: 'field' }, 'Picture set', move),
+      el('label', { class: 'field' }, 'Set', move),
       el('div', { class: 'actions' },
         el('button', { disabled: idx === 0, onclick: () => shift(-1) }, '← Earlier'),
         el('button', { disabled: idx === s.pictures.length - 1, onclick: () => shift(1) }, 'Later →'),
@@ -920,7 +1179,12 @@ function _unique(items) { return [...new Set(items)]; }
 
 // ---------------------------------------------------------------- uploads
 // Pictures get fitted to 1920x1080 in the browser before they're sent, so uploads are
-// small and the Pis never have to shrink big phone photos themselves.
+// small and the Pis never have to shrink big phone photos themselves. Videos (and sets to
+// import) go as they are, in pieces: a proxy such as Cloudflare limits how big one request
+// can be. The hub converts videos for the TVs.
+
+const VIDEO_RE = /\.(mp4|m4v|mov|mkv|webm|avi|wmv|mpe?g|3gp|mts|m2ts)$/i;
+const isVideo = f => (f.type || '').startsWith('video/') || VIDEO_RE.test(f.name);
 
 const queue = [];
 let uploading = false;
@@ -938,12 +1202,12 @@ function uploadPanel() {
 }
 
 function enqueue(sid, files) {
-  const pictures = files.filter(f => !f.type || f.type.startsWith('image/') || /\.(heic|heif)$/i.test(f.name));
-  if (!pictures.length) return toast('Those aren’t pictures.', true);
+  const picked = files.filter(f => isVideo(f) || !f.type || f.type.startsWith('image/') || /\.(heic|heif)$/i.test(f.name));
+  if (!picked.length) return toast('Those aren’t pictures or videos.', true);
   const dates = batchDates[sid] || {};
   const list = uploadPanel();
-  for (const file of pictures) {
-    const job = { file, sid, start: dates.start || '', end: dates.end || '' };
+  for (const file of picked) {
+    const job = { file, sid, kind: isVideo(file) ? 'video' : 'picture', start: dates.start || '', end: dates.end || '' };
     job.text = el('span', { class: 'sub' }, 'Waiting');
     job.bar = el('progress', { max: 1, value: 0 });
     job.li = el('li', {}, el('span', { class: 'up-name' }, file.name), job.text, job.bar);
@@ -959,11 +1223,22 @@ async function pump() {
   while (queue.length) {
     const job = queue.shift();
     try {
-      job.text.textContent = 'Getting it ready…';
-      const { full, thumb } = await prepare(job.file);
-      job.text.textContent = 'Uploading…';
-      await send(job, full, thumb);
-      job.text.textContent = 'Done';
+      if (job.kind === 'video') {
+        job.text.textContent = 'Uploading…';
+        await sendBig(job, 'video', { set: job.sid, name: job.file.name.replace(/\.[^.]+$/, ''), start: job.start, end: job.end });
+        job.text.textContent = 'Uploaded. The hub is converting it for the TVs: it shows in the set.';
+      } else if (job.kind === 'import') {
+        job.text.textContent = 'Uploading…';
+        const r = await sendBig(job, 'import', {});
+        job.text.textContent = `Imported as “${r.name}”`;
+        toast(`Imported the set “${r.name}”.`);
+      } else {
+        job.text.textContent = 'Getting it ready…';
+        const { full, thumb } = await prepare(job.file);
+        job.text.textContent = 'Uploading…';
+        await send(job, full, thumb);
+        job.text.textContent = 'Done';
+      }
       job.li.className = 'done';
       refresh();
     } catch (e) {
@@ -1030,6 +1305,68 @@ function send(job, full, thumb) {
   });
 }
 
+function importSets(files) {
+  const list = uploadPanel();
+  for (const file of files) {
+    const job = { file, kind: 'import' };
+    job.text = el('span', { class: 'sub' }, 'Waiting');
+    job.bar = el('progress', { max: 1, value: 0 });
+    job.li = el('li', {}, el('span', { class: 'up-name' }, 'Import ' + file.name), job.text, job.bar);
+    list.append(job.li);
+    queue.push(job);
+  }
+  pump();
+}
+
+// A big file, a piece at a time. A piece that doesn't get through is tried again.
+async function sendBig(job, kind, finish) {
+  const file = job.file;
+  const up = await api('/api/uploads', { kind, size: file.size, set: finish.set });
+  let offset = 0, tries = 0;
+  try {
+    while (offset < file.size) {
+      try {
+        const r = await sendPiece(up.id, offset, file.slice(offset, offset + up.chunk),
+                                  loaded => { job.bar.value = (offset + loaded) / file.size; });
+        offset = r.received;
+        tries = 0;
+      } catch (e) {
+        if (e.received !== undefined) { offset = e.received; continue; }  // the hub says where it's up to
+        if (!e.retry || ++tries > 5) throw e;
+        job.text.textContent = 'Connection lost. Trying again…';
+        await new Promise(r => setTimeout(r, 3000 * tries));
+        job.text.textContent = 'Uploading…';
+      }
+    }
+    job.text.textContent = kind === 'import' ? 'Importing…' : 'Uploaded. Handing it to the hub…';
+    return await api(`/api/uploads/${up.id}/done`, finish);
+  } catch (e) {
+    api(`/api/uploads/${up.id}/cancel`, {}).catch(() => {});
+    throw e;
+  }
+}
+
+function sendPiece(uid, offset, blob, progress) {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open('POST', `/api/uploads/${uid}`);
+    x.setRequestHeader('X-TV', '1');
+    x.setRequestHeader('X-Offset', String(offset));
+    x.upload.onprogress = e => { if (e.lengthComputable) progress(e.loaded); };
+    x.onload = () => {
+      let data = {};
+      try { data = JSON.parse(x.responseText); } catch {}
+      if (x.status === 200) return resolve(data);
+      const e = new Error(data.error || `Upload failed (${x.status}).`);
+      if (x.status === 409 && data.received !== undefined) e.received = data.received;
+      if (x.status >= 500 && x.status !== 507) e.retry = true;  // a proxy's hiccup, say
+      reject(e);
+    };
+    x.onerror = () => reject(Object.assign(new Error('Couldn’t reach the hub.'), { retry: true }));
+    x.send(blob);
+  });
+}
+
 // ---------------------------------------------------------------- start
 
 let loadedVersion = null;  // the hub version this page came from
@@ -1042,6 +1379,7 @@ async function refresh() {
   renderUpdates();
   renderTVs();
   renderSets(false);
+  renderSettings(false);
   $('#foot').textContent = `tvctl ${state.version} · hub “${state.hub ? state.hub.name : ''}” · ` +
     `${state.displays.filter(d => d.online).length} of ${state.displays.length} TVs online · Pi connections end-to-end encrypted`;
 }
@@ -1056,6 +1394,12 @@ function showTab(t) {
 }
 
 document.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () => showTab(b.dataset.tab)));
+$('#pic-dialog').addEventListener('close', () => { const v = $('#pic-dialog video'); if (v) v.pause(); });
+$('#tv-dialog').addEventListener('close', () => {
+  if (settings) clearInterval(settings.timer);
+  settings = null;
+  $('#tv-dialog').replaceChildren();  // and any password typed into it
+});
 // A picture dropped outside a set shouldn't make the browser open it instead.
 window.addEventListener('dragover', e => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); });
 window.addEventListener('drop', e => { if (e.dataTransfer.files.length) e.preventDefault(); });

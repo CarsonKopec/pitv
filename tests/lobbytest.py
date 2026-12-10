@@ -32,12 +32,13 @@ def command(*parts):
 
 
 FAKE_CEC = command(sys.executable, os.path.join(HERE, "fake_cec.py"))
+FAKE_NMCLI = command(sys.executable, os.path.join(HERE, "fake_nmcli.py"))
 
 
 def simulated_pi(tmp, fill=0):
     """Point tvctl at stand-ins for everything that touches real hardware, so the tests are safe
     to run even on a Pi plugged into a TV: a file for the screen (1920x1080, 16 bits per pixel),
-    fake_cec.py for cec-ctl, a reboot command that only counts, and no /etc/tvctl.env."""
+    fake_cec.py for cec-ctl, a reboot command that only counts, no Wi-Fi changes, and no /etc/tvctl.env."""
     fbsys = os.path.join(tmp, "fbsys")
     os.makedirs(fbsys, exist_ok=True)
     for k, v in {"virtual_size": "1920,1080", "bits_per_pixel": "16", "stride": "3840"}.items():
@@ -58,7 +59,8 @@ def simulated_pi(tmp, fill=0):
                           reboot_cmd=command(sys.executable, helper, marker), lib=lib)
     os.environ.update(TV_FB=fb, TV_FB_SYS=fbsys, TV_CEC_CMD=FAKE_CEC, FAKE_CEC_STATE=sim.cec_state,
                       TV_REBOOT_CMD=sim.reboot_cmd, TV_ENV_FILE=os.path.join(tmp, "no-such-env-file"),
-                      TV_LIB=lib, TV_UPDATE_CHECK="off", TV_UPDATE_API="http://127.0.0.1:9")
+                      TV_LIB=lib, TV_UPDATE_CHECK="off", TV_UPDATE_API="http://127.0.0.1:9",
+                      TV_NMCLI="off")  # never the computer's own NetworkManager (test_wifi uses fake_nmcli.py)
     os.environ.pop("TV_PASSWORD", None)
     return sim
 

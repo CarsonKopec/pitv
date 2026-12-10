@@ -31,9 +31,11 @@ case "${1:-}" in
   *) echo "Unknown option: $1  (just run: sudo bash setup.sh)"; exit 1 ;;
 esac
 
-echo "==> Installing cec-ctl (v4l-utils), Pillow, the cryptography library and fonts"
+echo "==> Installing cec-ctl (v4l-utils), Pillow, the cryptography library, fonts and mpv (for videos)"
 apt-get update -qq
 apt-get install -y v4l-utils python3-pil python3-cryptography fonts-dejavu-core
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends mpv \
+  || echo "    Couldn't install mpv now: the Pi tries again by itself when it has a video to play."
 
 echo "==> Installing tvctl"
 install -d /usr/local/lib/tvctl
